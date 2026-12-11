@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -131,18 +132,11 @@ func callTelegram(method string, payload any) (json.RawMessage, error) {
 
 // sendTelegramMessage 向指定 chat 发送 Telegram 消息
 func sendTelegramMessage(chatID int64, text string) error {
-	_, err := callTelegram("sendMessage", map[string]any{
-		"chat_id":                  chatID,
-		"text":                     text,
-		"parse_mode":               "HTML",
-		"disable_web_page_preview": true,
-	})
+	_, err := callTelegram("sendMessage", telegramMessagePayload(chatID, text, nil))
 	return err
 }
 
-// sendTelegramMenuMessage sends a message with an inline keyboard and returns
-// its message_id so subsequent interactions can edit the same bubble.
-func sendTelegramMenuMessage(chatID int64, text string, kb *inlineKeyboardMarkup) (int, error) {
+func telegramMessagePayload(chatID int64, text string, kb *inlineKeyboardMarkup) map[string]any {
 	payload := map[string]any{
 		"chat_id":                  chatID,
 		"text":                     text,
@@ -152,7 +146,13 @@ func sendTelegramMenuMessage(chatID int64, text string, kb *inlineKeyboardMarkup
 	if kb != nil {
 		payload["reply_markup"] = kb
 	}
-	raw, err := callTelegram("sendMessage", payload)
+	return payload
+}
+
+// sendTelegramMenuMessage sends a message with an inline keyboard and returns
+// its message_id so subsequent interactions can edit the same bubble.
+func sendTelegramMenuMessage(chatID int64, text string, kb *inlineKeyboardMarkup) (int, error) {
+	raw, err := callTelegram("sendMessage", telegramMessagePayload(chatID, text, kb))
 	if err != nil {
 		return 0, err
 	}
@@ -168,16 +168,8 @@ func sendTelegramMenuMessage(chatID int64, text string, kb *inlineKeyboardMarkup
 
 // editTelegramMessage edits an existing menu bubble in place.
 func editTelegramMessage(chatID int64, messageID int, text string, kb *inlineKeyboardMarkup) error {
-	payload := map[string]any{
-		"chat_id":                  chatID,
-		"message_id":               messageID,
-		"text":                     text,
-		"parse_mode":               "HTML",
-		"disable_web_page_preview": true,
-	}
-	if kb != nil {
-		payload["reply_markup"] = kb
-	}
+	payload := telegramMessagePayload(chatID, text, kb)
+	payload["message_id"] = messageID
 	_, err := callTelegram("editMessageText", payload)
 	return err
 }
@@ -195,20 +187,20 @@ func answerCallbackQuery(id, text string, alert bool) error {
 	return err
 }
 
-func isMessageNotModified(err error) bool {
+func telegramErrorDescription(err error) string {
 	var apiErr *telegramAPIError
 	if errors.As(err, &apiErr) {
-		return strings.Contains(strings.ToLower(apiErr.Description), "message is not modified")
+		return strings.ToLower(apiErr.Description)
 	}
-	return false
+	return ""
+}
+
+func isMessageNotModified(err error) bool {
+	return strings.Contains(telegramErrorDescription(err), "message is not modified")
 }
 
 func isMessageNotFound(err error) bool {
-	var apiErr *telegramAPIError
-	if !errors.As(err, &apiErr) {
-		return false
-	}
-	d := strings.ToLower(apiErr.Description)
+	d := telegramErrorDescription(err)
 	return strings.Contains(d, "message to edit not found") ||
 		strings.Contains(d, "message can't be edited") ||
 		strings.Contains(d, "message is not found")
@@ -282,9 +274,7 @@ func getTelegramUpdates(offset int) ([]tgUpdate, int, error) {
 
 	newOffset := offset
 	for _, u := range result.Result {
-		if u.UpdateID+1 > newOffset {
-			newOffset = u.UpdateID + 1
-		}
+		newOffset = max(newOffset, u.UpdateID+1)
 	}
 	return result.Result, newOffset, nil
 }
@@ -327,9 +317,7 @@ func handleTelegramMessage(msg *tgMessage) {
 	case "/start", "/menu":
 		clearPendingInput(msg.Chat.ID)
 		text, kb := renderHomePage()
-		if _, err := sendTelegramMenuMessage(msg.Chat.ID, text, kb); err != nil {
-			log.Printf("发送 Telegram 菜单失败: %v", err)
-		}
+		editMenuByID(msg.Chat.ID, 0, text, kb)
 		return
 	case "/cancel":
 		if p := peekPendingInput(msg.Chat.ID); p != nil && msg.From != nil && msg.From.ID == p.userID {
@@ -384,54 +372,31 @@ func handleTelegramCommand(msg *tgMessage) {
 // dispatchCommand 解析并执行命令，返回回复文本
 func dispatchCommand(text string) string {
 	cmd, rest := splitCommand(text)
-	feeds := getFeeds()
 
 	switch cmd {
 	case "/help", "/start", "/menu":
 		return helpText()
 
 	case "/keywords":
-		configMu.RLock()
-		kws := make([]Keyword, len(config.Keywords))
-		copy(kws, config.Keywords)
-		configMu.RUnlock()
+		kws := keywordSnapshot()
 		if len(kws) == 0 {
 			return "📋 当前没有设置任何关键词"
 		}
 		lines := make([]string, len(kws))
 		for i, kw := range kws {
-			src := kw.Source
-			if src == "" {
-				src = "all"
-			}
-			lines[i] = fmt.Sprintf("%d. [%s] %s", i+1, escapeHTML(src), escapeHTML(kw.Text))
+			lines[i] = fmt.Sprintf("%d. [%s] %s", i+1, escapeHTML(sourceLabel(kw.Source)), escapeHTML(kw.Text))
 		}
 		return "📋 <b>当前关键词列表:</b>\n" + strings.Join(lines, "\n")
 
 	case "/add":
-		source, keyword := parseKeywordArgs(rest, feeds)
+		source, keyword := parseKeywordArgs(rest, getFeeds())
 		if keyword == "" {
 			return "❌ 请提供关键词，例如: /add ns 搬瓦工 或 /add 关键词(监听所有)"
 		}
-		added, err := addKeyword(source, keyword)
-		srcLabel := source
-		if srcLabel == "" {
-			srcLabel = "all"
-		}
-		if err != nil {
-			if added {
-				return fmt.Sprintf("✅ 已添加关键词 [%s] <b>%s</b>，但保存配置失败: %s", escapeHTML(srcLabel), escapeHTML(keyword), escapeHTML(err.Error()))
-			}
-			return fmt.Sprintf("❌ 添加关键词失败: %s", escapeHTML(err.Error()))
-		}
-		if !added {
-			return fmt.Sprintf("⚠️ 关键词 [%s] <b>%s</b> 已存在", escapeHTML(srcLabel), escapeHTML(keyword))
-		}
-		log.Printf("Telegram 命令: 添加关键词 [%s] %s", srcLabel, keyword)
-		return fmt.Sprintf("✅ 已添加关键词: [%s] <b>%s</b>", escapeHTML(srcLabel), escapeHTML(keyword))
+		return addKeywordReply(source, keyword, keyword, "命令")
 
 	case "/del", "/remove":
-		source, keyword := parseKeywordArgs(rest, feeds)
+		source, keyword := parseKeywordArgs(rest, getFeeds())
 		if keyword == "" {
 			return "❌ 请提供关键词，例如: /del ns 搬瓦工 或 /del 关键词"
 		}
@@ -446,19 +411,19 @@ func dispatchCommand(text string) string {
 		return fmt.Sprintf("✅ 已删除关键词: <b>%s</b>", escapeHTML(keyword))
 
 	case "/email":
-		switch strings.ToLower(strings.TrimSpace(rest)) {
-		case "on":
-			if err := setEmailDisabled(false); err != nil {
-				return fmt.Sprintf("✅ 邮件通知已开启，但保存配置失败: %s", escapeHTML(err.Error()))
+		action := strings.ToLower(strings.TrimSpace(rest))
+		switch action {
+		case "on", "off":
+			disabled := action == "off"
+			label, icon := "开启", "✅"
+			if disabled {
+				label, icon = "关闭", "🔕"
 			}
-			log.Println("Telegram 命令: 开启邮件通知")
-			return "✅ 邮件通知已开启"
-		case "off":
-			if err := setEmailDisabled(true); err != nil {
-				return fmt.Sprintf("✅ 邮件通知已关闭，但保存配置失败: %s", escapeHTML(err.Error()))
+			if err := setEmailDisabled(disabled); err != nil {
+				return "✅ 邮件通知已" + label + "，但保存配置失败: " + escapeHTML(err.Error())
 			}
-			log.Println("Telegram 命令: 关闭邮件通知")
-			return "🔕 邮件通知已关闭"
+			log.Printf("Telegram 命令: %s邮件通知", label)
+			return icon + " 邮件通知已" + label
 		case "":
 			configMu.RLock()
 			disabled := config.Email.Disabled
@@ -472,31 +437,12 @@ func dispatchCommand(text string) string {
 		}
 
 	case "/status":
+		feeds := getFeeds()
 		configMu.RLock()
 		kwCount := len(config.Keywords)
 		emailDisabled := config.Email.Disabled
 		configMu.RUnlock()
-		emailStatus := "✅ 开启"
-		if emailDisabled {
-			emailStatus = "🔕 关闭"
-		}
-		return fmt.Sprintf(
-			"📊 <b>运行状态</b>\n\n"+
-				"🏷 <b>版本:</b> %s\n"+
-				"📡 <b>RSS 源:</b>\n%s\n\n"+
-				"⏱ <b>执行频率:</b> %s\n"+
-				"🔍 <b>关键词数量:</b> %d\n"+
-				"📧 <b>邮件通知:</b> %s\n"+
-				"💾 <b>缓存条目:</b> %d\n"+
-				"🕐 <b>当前时间:</b> %s",
-			escapeHTML(version),
-			formatFeedsForDisplayTG(feeds),
-			escapeHTML(getScheduleDesc()),
-			kwCount,
-			emailStatus,
-			cacheCount(),
-			time.Now().Format("2006-01-02 15:04:05"),
-		)
+		return statusText(feeds, kwCount, emailDisabled, "")
 
 	case "/version":
 		return versionText()
@@ -509,6 +455,29 @@ func dispatchCommand(text string) string {
 
 	default:
 		return ""
+	}
+}
+
+func keywordSnapshot() KeywordList {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return slices.Clone(config.Keywords)
+}
+
+func addKeywordReply(source, keyword, display, origin string) string {
+	added, err := addKeyword(source, keyword)
+	srcLabel := sourceLabel(source)
+	entry := fmt.Sprintf("[%s] <b>%s</b>", escapeHTML(srcLabel), escapeHTML(display))
+	switch {
+	case err != nil && added:
+		return "✅ 已添加关键词 " + entry + "，但保存配置失败: " + escapeHTML(err.Error())
+	case err != nil:
+		return "❌ 添加关键词失败: " + escapeHTML(err.Error())
+	case !added:
+		return "⚠️ 关键词 " + entry + " 已存在"
+	default:
+		log.Printf("Telegram %s: 添加关键词 [%s] %s", origin, srcLabel, keyword)
+		return "✅ 已添加关键词: " + entry
 	}
 }
 
@@ -538,44 +507,39 @@ func addKeyword(source, keyword string) (bool, error) {
 	if keyword == "" {
 		return false, fmt.Errorf("关键词为空")
 	}
+	kw := Keyword{Text: keyword, Source: source}
 	configMu.Lock()
-	for _, existing := range config.Keywords {
-		if existing.Text == keyword && existing.Source == source {
-			configMu.Unlock()
-			return false, nil
-		}
+	if slices.Contains(config.Keywords, kw) {
+		configMu.Unlock()
+		return false, nil
 	}
-	config.Keywords = append(config.Keywords, Keyword{Text: keyword, Source: source})
+	config.Keywords = append(config.Keywords, kw)
 	configMu.Unlock()
-	if err := saveConfig(); err != nil {
-		return true, err
-	}
-	return true, nil
+	return true, saveConfig()
 }
 
 // deleteKeyword removes an exact keyword/source pair.
 func deleteKeyword(source, keyword string) (bool, error) {
+	_, removed, err := removeKeyword(func(kw Keyword) bool {
+		return kw.Text == keyword && kw.Source == source
+	})
+	return removed, err
+}
+
+// removeKeyword deletes the first match and persists the new list.
+func removeKeyword(match func(Keyword) bool) (Keyword, bool, error) {
 	configMu.Lock()
-	idx := -1
-	for i, existing := range config.Keywords {
-		if existing.Text == keyword && existing.Source == source {
-			idx = i
-			break
+	for i, kw := range config.Keywords {
+		if match(kw) {
+			newKws := make(KeywordList, 0, len(config.Keywords)-1)
+			newKws = append(newKws, config.Keywords[:i]...)
+			config.Keywords = append(newKws, config.Keywords[i+1:]...)
+			configMu.Unlock()
+			return kw, true, saveConfig()
 		}
 	}
-	if idx < 0 {
-		configMu.Unlock()
-		return false, nil
-	}
-	newKws := make(KeywordList, 0, len(config.Keywords)-1)
-	newKws = append(newKws, config.Keywords[:idx]...)
-	newKws = append(newKws, config.Keywords[idx+1:]...)
-	config.Keywords = newKws
 	configMu.Unlock()
-	if err := saveConfig(); err != nil {
-		return true, err
-	}
-	return true, nil
+	return Keyword{}, false, nil
 }
 
 // setEmailDisabled toggles the email notification switch and persists it.

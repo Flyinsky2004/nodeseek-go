@@ -3,29 +3,41 @@ package main
 import (
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
 	"gopkg.in/gomail.v2"
 )
 
-// sendTestEmail 发送测试邮件
-func sendTestEmail() error {
-	configMu.RLock()
-	smtpHost := config.SMTP.Host
-	smtpPort := config.SMTP.Port
-	smtpUser := config.SMTP.User
-	smtpPass := config.SMTP.Pass
-	from := config.Email.From
-	to := append([]string(nil), config.Email.To...)
-	keywords := make([]Keyword, len(config.Keywords))
-	copy(keywords, config.Keywords)
-	configMu.RUnlock()
+type mailDelivery struct {
+	dialer  *gomail.Dialer
+	from    string
+	to      []string
+	subject string
+}
 
-	subject := "[RSS Monitor] 程序启动测试邮件"
+// snapshotMailDelivery reads SMTP and email settings under the caller's configMu read lock.
+func snapshotMailDelivery() mailDelivery {
+	smtp, email := config.SMTP, config.Email
+	return mailDelivery{
+		dialer:  gomail.NewDialer(smtp.Host, smtp.Port, smtp.User, smtp.Pass),
+		from:    email.From,
+		to:      append([]string(nil), email.To...),
+		subject: email.Subject,
+	}
+}
 
-	// 构建测试邮件内容
-	htmlBody := fmt.Sprintf(`
+func (d mailDelivery) send(subject, body string) error {
+	m := gomail.NewMessage()
+	m.SetHeader("From", d.from)
+	m.SetHeader("To", d.to...)
+	m.SetHeader("Subject", subject)
+	m.SetBody("text/html", body)
+	return d.dialer.DialAndSend(m)
+}
+
+const emailDocument = `
 <html>
 <head>
   <meta charset="utf-8">
@@ -80,47 +92,7 @@ func sendTestEmail() error {
       margin-bottom: 8px;
       font-weight: 500;
     }
-    .status {
-      display: inline-block;
-      background-color: #000;
-      color: #fff;
-      padding: 6px 12px;
-      border-radius: 4px;
-      font-size: 13px;
-      font-weight: 500;
-    }
-    .status.success {
-      background-color: #10b981;
-    }
-    .info-box {
-      background-color: #fafafa;
-      border: 1px solid #e5e5e5;
-      border-radius: 6px;
-      padding: 16px;
-      margin: 16px 0;
-    }
-    .info-item {
-      display: flex;
-      margin: 8px 0;
-      font-size: 13px;
-    }
-    .info-item:first-child {
-      margin-top: 0;
-    }
-    .info-item:last-child {
-      margin-bottom: 0;
-    }
-    .info-label {
-      color: #666;
-      min-width: 120px;
-      font-weight: 500;
-    }
-    .info-value {
-      color: #000;
-      flex: 1;
-      word-break: break-all;
-    }
-    .footer {
+%s    .footer {
       text-align: center;
       padding: 16px;
       color: #666;
@@ -133,10 +105,67 @@ func sendTestEmail() error {
 <body>
   <div class="container">
     <div class="header">
-      <h1>✅ 程序启动成功</h1>
+      <h1>%s</h1>
     </div>
     <div class="content">
-      <div class="section">
+%s    </div>
+    <div class="footer">
+      %s
+    </div>
+  </div>
+</body>
+</html>
+	`
+
+const emailDetailsCSS = `    .%[1]s {
+      background-color: #fafafa;
+      border: 1px solid #e5e5e5;
+      border-radius: 6px;
+      padding: 16px;
+      margin: 16px 0;
+    }
+    .%[2]s-item {
+      display: flex;
+      margin: 8px 0;
+      font-size: 13px;
+    }
+    .%[2]s-item:first-child {
+      margin-top: 0;
+    }
+    .%[2]s-item:last-child {
+      margin-bottom: 0;
+    }
+    .%[2]s-label {
+      color: #666;
+      min-width: %[3]dpx;
+      font-weight: 500;
+    }
+    .%[2]s-value {
+      color: #000;
+      flex: 1;%[4]s
+    }
+`
+
+const startupEmailCSS = `    .status {
+      display: inline-block;
+      background-color: #000;
+      color: #fff;
+      padding: 6px 12px;
+      border-radius: 4px;
+      font-size: 13px;
+      font-weight: 500;
+    }
+    .status.success {
+      background-color: #10b981;
+    }
+`
+
+const emailDetailRow = `%[1]s<div class="%[2]s-item">
+%[1]s  <span class="%[2]s-label">%[3]s</span>
+%[1]s  <span class="%[2]s-value">%[4]s</span>
+%[1]s</div>`
+
+const startupEmailContent = `      <div class="section">
         <div class="label">状态</div>
         <div>
           <span class="status success">运行中</span>
@@ -145,22 +174,10 @@ func sendTestEmail() error {
       <div class="section">
         <div class="label">配置信息</div>
         <div class="info-box">
-          <div class="info-item">
-            <span class="info-label">RSS 源</span>
-            <span class="info-value">%s</span>
-          </div>
-          <div class="info-item">
-            <span class="info-label">监控关键词</span>
-            <span class="info-value">%s</span>
-          </div>
-          <div class="info-item">
-            <span class="info-label">执行频率</span>
-            <span class="info-value">%s</span>
-          </div>
-          <div class="info-item">
-            <span class="info-label">收件人</span>
-            <span class="info-value">%s</span>
-          </div>
+%s
+%s
+%s
+%s
         </div>
       </div>
       <div class="section">
@@ -169,112 +186,9 @@ func sendTestEmail() error {
           这是一封启动测试邮件，用于验证 SMTP 配置是否正确。如果您收到这封邮件，说明邮件发送功能正常。程序将按照配置的频率自动监控 RSS 源，发现匹配关键词的新帖时会自动发送邮件通知。
         </p>
       </div>
-    </div>
-    <div class="footer">
-      RSS Monitor · %s
-    </div>
-  </div>
-</body>
-</html>
-	`,
-		formatFeedsForDisplay(getFeeds()),
-		formatKeywordsForDisplay(keywords),
-		getScheduleDesc(),
-		strings.Join(to, ", "),
-		time.Now().Format("2006-01-02 15:04:05"),
-	)
+`
 
-	// 创建邮件
-	m := gomail.NewMessage()
-	m.SetHeader("From", from)
-	m.SetHeader("To", to...)
-	m.SetHeader("Subject", subject)
-	m.SetBody("text/html", htmlBody)
-
-	// 创建 SMTP 拨号器
-	d := gomail.NewDialer(smtpHost, smtpPort, smtpUser, smtpPass)
-
-	// 发送邮件
-	if err := d.DialAndSend(m); err != nil {
-		return fmt.Errorf("发送测试邮件失败: %w", err)
-	}
-
-	return nil
-}
-
-// sendEmail 发送邮件
-func sendEmail(item Item, keywords []string, feed RSSFeed) error {
-	configMu.RLock()
-	subjectTemplate := config.Email.Subject
-	from := config.Email.From
-	to := append([]string(nil), config.Email.To...)
-	smtpHost := config.SMTP.Host
-	smtpPort := config.SMTP.Port
-	smtpUser := config.SMTP.User
-	smtpPass := config.SMTP.Pass
-	configMu.RUnlock()
-
-	// 替换邮件主题中的占位符
-	subject := strings.ReplaceAll(subjectTemplate, "{title}", item.Title)
-	subject = strings.ReplaceAll(subject, "{source}", feed.Name)
-
-	// 构建 HTML 邮件内容
-	htmlBody := fmt.Sprintf(`
-<html>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <style>
-    * {
-      box-sizing: border-box;
-    }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-      line-height: 1.6;
-      color: #000;
-      background-color: #fafafa;
-      margin: 0;
-      padding: 20px;
-      font-size: 14px;
-    }
-    .container {
-      max-width: 600px;
-      margin: 0 auto;
-      background-color: #fff;
-      border: 1px solid #e5e5e5;
-      border-radius: 8px;
-      overflow: hidden;
-    }
-    .header {
-      background-color: #000;
-      color: #fff;
-      padding: 24px 24px;
-      border-bottom: 1px solid #e5e5e5;
-    }
-    .header h1 {
-      margin: 0;
-      font-size: 18px;
-      font-weight: 600;
-      line-height: 1.4;
-    }
-    .content {
-      padding: 24px;
-    }
-    .section {
-      margin-bottom: 24px;
-    }
-    .section:last-child {
-      margin-bottom: 0;
-    }
-    .label {
-      font-size: 12px;
-      color: #666;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      margin-bottom: 8px;
-      font-weight: 500;
-    }
-    .keywords {
+const postKeywordsCSS = `    .keywords {
       display: inline-block;
       background-color: #000;
       color: #fff;
@@ -284,34 +198,9 @@ func sendEmail(item Item, keywords []string, feed RSSFeed) error {
       font-weight: 500;
       margin: 4px 4px 4px 0;
     }
-    .meta {
-      background-color: #fafafa;
-      border: 1px solid #e5e5e5;
-      border-radius: 6px;
-      padding: 16px;
-      margin: 16px 0;
-    }
-    .meta-item {
-      display: flex;
-      margin: 8px 0;
-      font-size: 13px;
-    }
-    .meta-item:first-child {
-      margin-top: 0;
-    }
-    .meta-item:last-child {
-      margin-bottom: 0;
-    }
-    .meta-label {
-      color: #666;
-      min-width: 80px;
-      font-weight: 500;
-    }
-    .meta-value {
-      color: #000;
-      flex: 1;
-    }
-    .description {
+`
+
+const postContentCSS = `    .description {
       background-color: #fafafa;
       border-left: 3px solid #000;
       padding: 16px;
@@ -344,44 +233,18 @@ func sendEmail(item Item, keywords []string, feed RSSFeed) error {
       background-color: #333;
       border-color: #333;
     }
-    .footer {
-      text-align: center;
-      padding: 16px;
-      color: #666;
-      font-size: 12px;
-      background-color: #fafafa;
-      border-top: 1px solid #e5e5e5;
-    }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <div class="header">
-      <h1>%s</h1>
-    </div>
-    <div class="content">
-      <div class="section">
+`
+
+const postEmailContent = `      <div class="section">
         <div class="label">匹配关键词</div>
         <div>
           %s
         </div>
       </div>
       <div class="meta">
-        <div class="meta-item">
-          <span class="meta-label">来源</span>
-          <span class="meta-value">%s</span>
-        </div>        <div class="meta-item">
-          <span class="meta-label">发布时间</span>
-          <span class="meta-value">%s</span>
-        </div>
-        <div class="meta-item">
-          <span class="meta-label">作者</span>
-          <span class="meta-value">%s</span>
-        </div>
-        <div class="meta-item">
-          <span class="meta-label">分类</span>
-          <span class="meta-value">%s</span>
-        </div>
+%s%s
+%s
+%s
       </div>
       <div class="section">
         <div class="label">内容摘要</div>
@@ -392,39 +255,55 @@ func sendEmail(item Item, keywords []string, feed RSSFeed) error {
       <div class="button-wrapper">
         <a href="%s" class="link-button" target="_blank">查看完整内容 →</a>
       </div>
-    </div>
-    <div class="footer">
-      RSS Monitor
-    </div>
-  </div>
-</body>
-</html>
-	`,
-		item.Title,
+`
+
+// sendTestEmail 发送测试邮件
+func sendTestEmail() error {
+	configMu.RLock()
+	delivery := snapshotMailDelivery()
+	keywords := slices.Clone(config.Keywords)
+	configMu.RUnlock()
+
+	styles := startupEmailCSS + fmt.Sprintf(emailDetailsCSS, "info-box", "info", 120, "\n      word-break: break-all;")
+	const indent = "          "
+	content := fmt.Sprintf(startupEmailContent,
+		fmt.Sprintf(emailDetailRow, indent, "info", "RSS 源", formatFeedsForDisplay(getFeeds())),
+		fmt.Sprintf(emailDetailRow, indent, "info", "监控关键词", formatKeywordsForDisplay(keywords)),
+		fmt.Sprintf(emailDetailRow, indent, "info", "执行频率", getScheduleDesc()),
+		fmt.Sprintf(emailDetailRow, indent, "info", "收件人", strings.Join(delivery.to, ", ")),
+	)
+	footer := "RSS Monitor · " + time.Now().Format("2006-01-02 15:04:05")
+	body := fmt.Sprintf(emailDocument, styles, "✅ 程序启动成功", content, footer)
+	if err := delivery.send("[RSS Monitor] 程序启动测试邮件", body); err != nil {
+		return fmt.Errorf("发送测试邮件失败: %w", err)
+	}
+	return nil
+}
+
+// sendEmail 发送邮件
+func sendEmail(item Item, keywords []string, feed RSSFeed) error {
+	configMu.RLock()
+	delivery := snapshotMailDelivery()
+	configMu.RUnlock()
+
+	subject := strings.ReplaceAll(delivery.subject, "{title}", item.Title)
+	subject = strings.ReplaceAll(subject, "{source}", feed.Name)
+
+	styles := postKeywordsCSS + fmt.Sprintf(emailDetailsCSS, "meta", "meta", 80, "") + postContentCSS
+	const indent = "        "
+	content := fmt.Sprintf(postEmailContent,
 		formatKeywords(keywords),
-		feed.Name,
-		item.PubDate,
-		item.GetCreator(),
-		item.Category,
+		fmt.Sprintf(emailDetailRow, indent, "meta", "来源", feed.Name),
+		fmt.Sprintf(emailDetailRow, indent, "meta", "发布时间", item.PubDate),
+		fmt.Sprintf(emailDetailRow, indent, "meta", "作者", item.GetCreator()),
+		fmt.Sprintf(emailDetailRow, indent, "meta", "分类", item.Category),
 		item.Description,
 		item.Link,
 	)
-
-	// 创建邮件
-	m := gomail.NewMessage()
-	m.SetHeader("From", from)
-	m.SetHeader("To", to...)
-	m.SetHeader("Subject", subject)
-	m.SetBody("text/html", htmlBody)
-
-	// 创建 SMTP 拨号器
-	d := gomail.NewDialer(smtpHost, smtpPort, smtpUser, smtpPass)
-
-	// 发送邮件
-	if err := d.DialAndSend(m); err != nil {
+	body := fmt.Sprintf(emailDocument, styles, item.Title, content, "RSS Monitor")
+	if err := delivery.send(subject, body); err != nil {
 		return fmt.Errorf("发送邮件失败: %w", err)
 	}
-
 	log.Printf("邮件发送成功: %s", item.Title)
 	return nil
 }
@@ -449,26 +328,12 @@ func formatFeedsForDisplayTG(feeds []RSSFeed) string {
 
 // formatKeywordsForDisplayTG 格式化关键词列表（含来源）用于 Telegram 显示
 func formatKeywordsForDisplayTG(keywords []Keyword) string {
-	var parts []string
-	for _, kw := range keywords {
-		src := kw.Source
-		if src == "" {
-			src = "all"
-		}
-		parts = append(parts, fmt.Sprintf("[%s] %s", escapeHTML(src), escapeHTML(kw.Text)))
-	}
-	if len(parts) == 0 {
-		return "无"
-	}
-	return strings.Join(parts, ", ")
+	return escapeHTML(formatKeywordsForDisplay(keywords))
 }
 
 // sendTelegramTestMessage 发送 Telegram 启动通知
 func sendTelegramTestMessage() error {
-	configMu.RLock()
-	keywords := make([]Keyword, len(config.Keywords))
-	copy(keywords, config.Keywords)
-	configMu.RUnlock()
+	keywords := keywordSnapshot()
 
 	text := fmt.Sprintf(
 		"✅ <b>RSS Monitor 启动成功</b>\n\n"+

@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -188,12 +189,7 @@ func telegramEnabled() bool {
 func isAllowedChat(chatID int64) bool {
 	configMu.RLock()
 	defer configMu.RUnlock()
-	for _, id := range config.Telegram.ChatIDs {
-		if id == chatID {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(config.Telegram.ChatIDs, chatID)
 }
 
 // canManageBot reports whether userID may perform state-changing actions in
@@ -208,12 +204,7 @@ func canManageBot(chatID int64, chatType string, userID int64) bool {
 	}
 	configMu.RLock()
 	defer configMu.RUnlock()
-	for _, id := range config.Telegram.AdminUserIDs {
-		if id == userID {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(config.Telegram.AdminUserIDs, userID)
 }
 
 // getScheduleDesc 获取调度描述

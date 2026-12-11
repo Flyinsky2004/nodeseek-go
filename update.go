@@ -95,25 +95,20 @@ var supportedPlatforms = []struct{ GOOS, GOARCH string }{
 
 // assetNameFor returns the exact release asset name for a platform.
 func assetNameFor(goos, goarch string) (string, error) {
-	supported := false
 	for _, p := range supportedPlatforms {
 		if p.GOOS == goos && p.GOARCH == goarch {
-			supported = true
-			break
+			name := fmt.Sprintf("%s-%s-%s", appName, goos, goarch)
+			if goos == "windows" {
+				name += ".exe"
+			}
+			return name, nil
 		}
 	}
-	if !supported {
-		names := make([]string, len(supportedPlatforms))
-		for i, p := range supportedPlatforms {
-			names[i] = p.GOOS + "/" + p.GOARCH
-		}
-		return "", fmt.Errorf("不支持的平台 %s/%s（支持 %s）", goos, goarch, strings.Join(names, "、"))
+	names := make([]string, len(supportedPlatforms))
+	for i, p := range supportedPlatforms {
+		names[i] = p.GOOS + "/" + p.GOARCH
 	}
-	name := fmt.Sprintf("%s-%s-%s", appName, goos, goarch)
-	if goos == "windows" {
-		name += ".exe"
-	}
-	return name, nil
+	return "", fmt.Errorf("不支持的平台 %s/%s（支持 %s）", goos, goarch, strings.Join(names, "、"))
 }
 
 func fetchLatestRelease(ctx context.Context) (*ReleaseInfo, error) {
@@ -211,6 +206,22 @@ func fetchReleaseChecksums(ctx context.Context, rel *ReleaseInfo) (map[string]st
 	return parseChecksums(data)
 }
 
+func releaseAssetAndChecksum(ctx context.Context, rel *ReleaseInfo, name string) (*ReleaseAsset, string, error) {
+	asset, err := findReleaseAsset(rel, name)
+	if err != nil {
+		return nil, "", err
+	}
+	sums, err := fetchReleaseChecksums(ctx, rel)
+	if err != nil {
+		return nil, "", err
+	}
+	expected, ok := sums[name]
+	if !ok {
+		return nil, "", fmt.Errorf("checksums.txt 中缺少 %s 的校验值，拒绝安装", name)
+	}
+	return asset, expected, nil
+}
+
 func downloadBytes(ctx context.Context, url string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -261,33 +272,31 @@ func downloadAndVerify(ctx context.Context, asset ReleaseAsset, expectedSHA, dir
 		return "", fmt.Errorf("创建临时文件失败: %w", err)
 	}
 	tmp := f.Name()
-	cleanup := func() {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-	}
+	verified := false
+	defer func() {
+		if !verified {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
 
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxDownloadSize+1))
 	if err != nil {
-		cleanup()
 		return "", fmt.Errorf("写入更新包失败: %w", err)
 	}
 	if n > maxDownloadSize {
-		cleanup()
 		return "", fmt.Errorf("更新包超过大小限制 %d 字节", maxDownloadSize)
 	}
 	if err := f.Sync(); err != nil {
-		cleanup()
 		return "", fmt.Errorf("同步更新包失败: %w", err)
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return "", fmt.Errorf("关闭更新包失败: %w", err)
 	}
 
 	actual := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(actual, expectedSHA) {
-		_ = os.Remove(tmp)
 		return "", fmt.Errorf("SHA256 校验失败: 期望 %s，实际 %s", expectedSHA, actual)
 	}
 
@@ -298,9 +307,9 @@ func downloadAndVerify(ctx context.Context, asset ReleaseAsset, expectedSHA, dir
 		}
 	}
 	if err := os.Chmod(tmp, mode); err != nil {
-		_ = os.Remove(tmp)
 		return "", fmt.Errorf("设置可执行权限失败: %w", err)
 	}
+	verified = true
 	return tmp, nil
 }
 
@@ -325,16 +334,9 @@ func buildPendingUpdate(ctx context.Context, rel *ReleaseInfo) (*pendingUpdate, 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := findReleaseAsset(rel, assetName); err != nil {
-		return nil, err
-	}
-	sums, err := fetchReleaseChecksums(ctx, rel)
+	_, expected, err := releaseAssetAndChecksum(ctx, rel, assetName)
 	if err != nil {
 		return nil, err
-	}
-	expected, ok := sums[assetName]
-	if !ok {
-		return nil, fmt.Errorf("checksums.txt 中缺少 %s 的校验值，拒绝安装", assetName)
 	}
 	return &pendingUpdate{
 		Tag:       rel.TagName,
@@ -446,17 +448,9 @@ func installPreparedUpdate(ctx context.Context, p *pendingUpdate) (*updateResult
 		return nil, fmt.Errorf("当前版本 %s 已不低于 %s，取消安装", version, rel.TagName)
 	}
 
-	asset, err := findReleaseAsset(rel, p.AssetName)
+	asset, expected, err := releaseAssetAndChecksum(ctx, rel, p.AssetName)
 	if err != nil {
 		return nil, err
-	}
-	sums, err := fetchReleaseChecksums(ctx, rel)
-	if err != nil {
-		return nil, err
-	}
-	expected, ok := sums[p.AssetName]
-	if !ok {
-		return nil, fmt.Errorf("checksums.txt 中缺少 %s 的校验值，拒绝安装", p.AssetName)
 	}
 	if !strings.EqualFold(expected, p.Checksum) {
 		return nil, fmt.Errorf("校验值已变化，拒绝安装（确认时 %s，当前 %s）", p.Checksum, expected)
@@ -476,19 +470,14 @@ func installPreparedUpdate(ctx context.Context, p *pendingUpdate) (*updateResult
 		_ = os.Remove(temp)
 		return nil, err
 	}
-	if !installed {
-		return &updateResult{
-			Version:       rel.TagName,
-			ExecPath:      execPath,
-			ManualReplace: true,
-			NewPath:       newPath,
-		}, nil
+	result := &updateResult{Version: rel.TagName, ExecPath: execPath}
+	if installed {
+		result.BackupPath = backup
+	} else {
+		result.ManualReplace = true
+		result.NewPath = newPath
 	}
-	return &updateResult{
-		Version:    rel.TagName,
-		ExecPath:   execPath,
-		BackupPath: backup,
-	}, nil
+	return result, nil
 }
 
 // performUpdate is the convenience path used by tests and any non-interactive
@@ -526,26 +515,26 @@ func createExecutableBackup(execPath string) (string, error) {
 		return "", err
 	}
 	path := dst.Name()
-	cleanup := func() {
-		_ = dst.Close()
-		_ = os.Remove(path)
-	}
+	ready := false
+	defer func() {
+		if !ready {
+			_ = dst.Close()
+			_ = os.Remove(path)
+		}
+	}()
 	if _, err := io.Copy(dst, src); err != nil {
-		cleanup()
 		return "", err
 	}
 	if err := dst.Sync(); err != nil {
-		cleanup()
 		return "", err
 	}
 	if err := dst.Close(); err != nil {
-		_ = os.Remove(path)
 		return "", err
 	}
 	if err := os.Chmod(path, info.Mode().Perm()); err != nil {
-		_ = os.Remove(path)
 		return "", err
 	}
+	ready = true
 	return path, nil
 }
 

@@ -43,7 +43,11 @@ func backButton() inlineKeyboardButton {
 }
 
 func backKeyboard() *inlineKeyboardMarkup {
-	return &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{{backButton()}}}
+	return keyboardWithBack()
+}
+
+func keyboardWithBack(buttons ...inlineKeyboardButton) *inlineKeyboardMarkup {
+	return &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{append(buttons, backButton())}}
 }
 
 func emptyKeyboard() *inlineKeyboardMarkup {
@@ -101,6 +105,20 @@ func keywordHash(kw Keyword) string {
 	return hex.EncodeToString(sum[:])[:keywordHashLen]
 }
 
+func appendPageNavigation(rows [][]inlineKeyboardButton, page, total int, action string) [][]inlineKeyboardButton {
+	var nav []inlineKeyboardButton
+	if page > 0 {
+		nav = append(nav, cbButton("⬅️ 上一页", fmt.Sprintf("m:%s:%d", action, page-1)))
+	}
+	if page < total-1 {
+		nav = append(nav, cbButton("下一页 ➡️", fmt.Sprintf("m:%s:%d", action, page+1)))
+	}
+	if len(nav) > 0 {
+		rows = append(rows, nav)
+	}
+	return rows
+}
+
 // ---------------------------------------------------------------------------
 // Menu rendering
 // ---------------------------------------------------------------------------
@@ -120,11 +138,6 @@ func renderHomePage() (string, *inlineKeyboardMarkup) {
 	if feedLabel == "" {
 		feedLabel = "未配置"
 	}
-	emailStatus := "✅ 开启"
-	if emailDisabled {
-		emailStatus = "🔕 关闭"
-	}
-
 	text := fmt.Sprintf(
 		"🤖 <b>NodeSeek RSS Monitor</b>\n"+
 			"版本: <code>%s</code>\n\n"+
@@ -132,7 +145,7 @@ func renderHomePage() (string, *inlineKeyboardMarkup) {
 			"🔍 关键词: %d 个\n"+
 			"📧 邮件: %s\n\n"+
 			"请选择操作：",
-		escapeHTML(version), feedLabel, kwCount, emailStatus,
+		escapeHTML(version), feedLabel, kwCount, emailStatusLabel(emailDisabled),
 	)
 
 	kb := &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{
@@ -150,46 +163,46 @@ func renderStatusPage() (string, *inlineKeyboardMarkup) {
 	tgConfigured := config.Telegram.Token != "" && len(config.Telegram.ChatIDs) > 0
 	configMu.RUnlock()
 
-	emailStatus := "✅ 开启"
-	if emailDisabled {
-		emailStatus = "🔕 关闭"
-	}
 	tgStatus := "✅ 已启用"
 	if !tgConfigured {
 		tgStatus = "⚪ 未配置"
 	}
 
-	text := fmt.Sprintf(
+	text := statusText(getFeeds(), kwCount, emailDisabled, "💬 <b>Telegram:</b> "+tgStatus+"\n")
+	return text, keyboardWithBack(cbButton("🔄 刷新", "m:status"))
+}
+
+func emailStatusLabel(disabled bool) string {
+	if disabled {
+		return "🔕 关闭"
+	}
+	return "✅ 开启"
+}
+
+func statusText(feeds []RSSFeed, kwCount int, emailDisabled bool, telegramLine string) string {
+	return fmt.Sprintf(
 		"📊 <b>运行状态</b>\n\n"+
 			"🏷 <b>版本:</b> %s\n"+
 			"📡 <b>RSS 源:</b>\n%s\n\n"+
 			"⏱ <b>执行频率:</b> %s\n"+
 			"🔍 <b>关键词数量:</b> %d\n"+
 			"📧 <b>邮件通知:</b> %s\n"+
-			"💬 <b>Telegram:</b> %s\n"+
+			"%s"+
 			"💾 <b>缓存条目:</b> %d\n"+
 			"🕐 <b>当前时间:</b> %s",
 		escapeHTML(version),
-		formatFeedsForDisplayTG(getFeeds()),
+		formatFeedsForDisplayTG(feeds),
 		escapeHTML(getScheduleDesc()),
 		kwCount,
-		emailStatus,
-		tgStatus,
+		emailStatusLabel(emailDisabled),
+		telegramLine,
 		cacheCount(),
 		time.Now().Format("2006-01-02 15:04:05"),
 	)
-
-	kb := &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{
-		{cbButton("🔄 刷新", "m:status"), backButton()},
-	}}
-	return text, kb
 }
 
 func renderKeywordsPage(page int) (string, *inlineKeyboardMarkup) {
-	configMu.RLock()
-	kws := make([]Keyword, len(config.Keywords))
-	copy(kws, config.Keywords)
-	configMu.RUnlock()
+	kws := keywordSnapshot()
 
 	total := pageCount(len(kws))
 	page = clampPage(page, total)
@@ -200,10 +213,7 @@ func renderKeywordsPage(page int) (string, *inlineKeyboardMarkup) {
 		b.WriteString("当前没有设置任何关键词。\n点击下方「➕ 添加」创建。")
 	} else {
 		start := page * menuPageSize
-		end := start + menuPageSize
-		if end > len(kws) {
-			end = len(kws)
-		}
+		end := min(start+menuPageSize, len(kws))
 		for i := start; i < end; i++ {
 			kw := kws[i]
 			fmt.Fprintf(&b, "%d. [%s] %s\n", i+1, escapeHTML(sourceLabel(kw.Source)), escapeHTML(truncateText(kw.Text, maxMenuDisplayKeyword)))
@@ -213,27 +223,13 @@ func renderKeywordsPage(page int) (string, *inlineKeyboardMarkup) {
 	rows := [][]inlineKeyboardButton{
 		{cbButton("➕ 添加", "m:kwadd"), cbButton("🗑 删除", "m:kwdel")},
 	}
-	if total > 1 {
-		var nav []inlineKeyboardButton
-		if page > 0 {
-			nav = append(nav, cbButton("⬅️ 上一页", fmt.Sprintf("m:kw:%d", page-1)))
-		}
-		if page < total-1 {
-			nav = append(nav, cbButton("下一页 ➡️", fmt.Sprintf("m:kw:%d", page+1)))
-		}
-		if len(nav) > 0 {
-			rows = append(rows, nav)
-		}
-	}
+	rows = appendPageNavigation(rows, page, total, "kw")
 	rows = append(rows, []inlineKeyboardButton{backButton()})
 	return b.String(), &inlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
 func renderDeletePage(page int) (string, *inlineKeyboardMarkup) {
-	configMu.RLock()
-	kws := make([]Keyword, len(config.Keywords))
-	copy(kws, config.Keywords)
-	configMu.RUnlock()
+	kws := keywordSnapshot()
 
 	total := pageCount(len(kws))
 	page = clampPage(page, total)
@@ -248,10 +244,7 @@ func renderDeletePage(page int) (string, *inlineKeyboardMarkup) {
 
 	rows := [][]inlineKeyboardButton{}
 	start := page * menuPageSize
-	end := start + menuPageSize
-	if end > len(kws) {
-		end = len(kws)
-	}
+	end := min(start+menuPageSize, len(kws))
 	for i := start; i < end; i++ {
 		kw := kws[i]
 		label := fmt.Sprintf("❌ [%s] %s", sourceLabel(kw.Source), kw.Text)
@@ -259,18 +252,7 @@ func renderDeletePage(page int) (string, *inlineKeyboardMarkup) {
 			cbButton(buttonLabel(label, 48), "m:del:"+keywordHash(kw)),
 		})
 	}
-	if total > 1 {
-		var nav []inlineKeyboardButton
-		if page > 0 {
-			nav = append(nav, cbButton("⬅️ 上一页", fmt.Sprintf("m:delp:%d", page-1)))
-		}
-		if page < total-1 {
-			nav = append(nav, cbButton("下一页 ➡️", fmt.Sprintf("m:delp:%d", page+1)))
-		}
-		if len(nav) > 0 {
-			rows = append(rows, nav)
-		}
-	}
+	rows = appendPageNavigation(rows, page, total, "delp")
 	rows = append(rows, []inlineKeyboardButton{cbButton("⬅️ 返回关键词", "m:kw:0")})
 	return b.String(), &inlineKeyboardMarkup{InlineKeyboard: rows}
 }
@@ -314,11 +296,9 @@ func renderEmailPage(note string) (string, *inlineKeyboardMarkup) {
 	to := append([]string(nil), config.Email.To...)
 	configMu.RUnlock()
 
-	status := "✅ 开启"
 	toggleText := "🔕 关闭邮件"
 	toggleData := "m:email:off"
 	if disabled {
-		status = "🔕 关闭"
 		toggleText = "✅ 开启邮件"
 		toggleData = "m:email:on"
 	}
@@ -344,7 +324,7 @@ func renderEmailPage(note string) (string, *inlineKeyboardMarkup) {
 			"当前状态: %s\n"+
 			"SMTP: %s\n"+
 			"收件人: %s",
-		status, escapeHTML(smtpLabel), toLabel,
+		emailStatusLabel(disabled), escapeHTML(smtpLabel), toLabel,
 	)
 	kb := &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{
 		{cbButton(toggleText, toggleData)},
@@ -364,35 +344,22 @@ func renderVersionPage() (string, *inlineKeyboardMarkup) {
 	if isDevVersion(version) {
 		text += "\n\n⚠️ 当前为开发构建，版本比较仅供参考。"
 	}
-	kb := &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{
-		{cbButton("🔄 检查更新", "m:chk"), backButton()},
-	}}
-	return text, kb
+	return text, keyboardWithBack(cbButton("🔄 检查更新", "m:chk"))
 }
 
 func renderUpdateCheckPage(current string, rel *ReleaseInfo, checkErr error, nonce string) (string, *inlineKeyboardMarkup) {
+	retry := cbButton("🔄 重试", "m:chk")
 	if checkErr != nil {
 		text := "❌ <b>检查更新失败</b>\n\n" + escapeHTML(truncateText(checkErr.Error(), 800))
-		kb := &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{
-			{cbButton("🔄 重试", "m:chk"), backButton()},
-		}}
-		return text, kb
+		return text, keyboardWithBack(retry)
 	}
 	if rel == nil {
-		text := "❌ <b>检查更新失败</b>\n\n未获取到 Release 信息。"
-		kb := &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{
-			{cbButton("🔄 重试", "m:chk"), backButton()},
-		}}
-		return text, kb
+		return "❌ <b>检查更新失败</b>\n\n未获取到 Release 信息。", keyboardWithBack(retry)
 	}
 
 	available, dev, err := updateAvailability(current, rel.TagName)
 	if err != nil {
-		text := "❌ <b>版本比较失败</b>\n\n" + escapeHTML(err.Error())
-		kb := &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{
-			{cbButton("🔄 重试", "m:chk"), backButton()},
-		}}
-		return text, kb
+		return "❌ <b>版本比较失败</b>\n\n" + escapeHTML(err.Error()), keyboardWithBack(retry)
 	}
 
 	var b strings.Builder
@@ -480,11 +447,7 @@ func handleTelegramCallback(cb *tgCallbackQuery) {
 		_ = answerCallbackQuery(cb.ID, "未知操作", true)
 		return
 	}
-	action := parts[1]
-	var args []string
-	if len(parts) > 2 {
-		args = parts[2:]
-	}
+	action, args := parts[1], parts[2:]
 	if isSensitiveMenuAction(action, args) && !canManageBot(chatID, cb.Message.Chat.Type, cb.From.ID) {
 		_ = answerCallbackQuery(cb.ID, "仅管理员可在私聊中执行此操作", true)
 		return
@@ -499,57 +462,51 @@ func handleTelegramCallback(cb *tgCallbackQuery) {
 	// Every callback must be answered, even when the follow-up work is async.
 	_ = answerCallbackQuery(cb.ID, "", false)
 
+	var arg string
+	if len(args) > 0 {
+		arg = args[0]
+	}
+	var text string
+	var kb *inlineKeyboardMarkup
 	switch action {
 	case "home":
-		text, kb := renderHomePage()
-		editMenu(cb, text, kb)
+		text, kb = renderHomePage()
 	case "status":
-		text, kb := renderStatusPage()
-		editMenu(cb, text, kb)
+		text, kb = renderStatusPage()
 	case "kw":
-		page := parsePageArg(parts, 2)
-		text, kb := renderKeywordsPage(page)
-		editMenu(cb, text, kb)
+		text, kb = renderKeywordsPage(parsePageArg(parts, 2))
 	case "kwadd":
-		text, kb := renderAddSourcePage()
-		editMenu(cb, text, kb)
+		text, kb = renderAddSourcePage()
 	case "addsrc":
 		startAddKeyword(cb, parsePageArg(parts, 2))
+		return
 	case "kwdel":
-		text, kb := renderDeletePage(0)
-		editMenu(cb, text, kb)
+		text, kb = renderDeletePage(0)
 	case "delp":
-		text, kb := renderDeletePage(parsePageArg(parts, 2))
-		editMenu(cb, text, kb)
+		text, kb = renderDeletePage(parsePageArg(parts, 2))
 	case "del":
-		hash := ""
-		if len(parts) >= 3 {
-			hash = parts[2]
-		}
-		handleDeleteKeyword(cb, hash)
+		handleDeleteKeyword(cb, arg)
+		return
 	case "email":
 		handleEmailMenu(cb, args)
+		return
 	case "help":
-		text, kb := renderHelpPage()
-		editMenu(cb, text, kb)
+		text, kb = renderHelpPage()
 	case "ver":
-		text, kb := renderVersionPage()
-		editMenu(cb, text, kb)
+		text, kb = renderVersionPage()
 	case "chk":
 		startUpdateCheck(cb)
+		return
 	case "upd":
-		nonce := ""
-		if len(parts) >= 3 {
-			nonce = parts[2]
-		}
-		startUpdateInstall(cb, nonce)
+		startUpdateInstall(cb, arg)
+		return
 	case "cancel":
 		clearPendingInput(chatID)
-		text, kb := renderHomePage()
-		editMenu(cb, text, kb)
+		text, kb = renderHomePage()
 	default:
-		editMenu(cb, "❓ 未知操作。", backKeyboard())
+		text, kb = "❓ 未知操作。", backKeyboard()
 	}
+	editMenu(cb, text, kb)
 }
 
 func editMenu(cb *tgCallbackQuery, text string, kb *inlineKeyboardMarkup) {
@@ -608,47 +565,25 @@ func startAddKeyword(cb *tgCallbackQuery, idx int) {
 
 func handleDeleteKeyword(cb *tgCallbackQuery, hash string) {
 	kw, removed, err := deleteKeywordByHash(hash)
+	var note string
 	switch {
 	case err != nil:
-		text, kb := renderDeletePage(0)
-		editMenu(cb, "❌ 删除失败: "+escapeHTML(err.Error())+"\n\n"+text, kb)
+		note = "❌ 删除失败: " + escapeHTML(err.Error())
 	case !removed:
-		text, kb := renderDeletePage(0)
-		editMenu(cb, "⚠️ 关键词不存在或已删除。\n\n"+text, kb)
+		note = "⚠️ 关键词不存在或已删除。"
 	default:
 		log.Printf("Telegram 菜单: 删除关键词 [%s] %s", kw.Source, kw.Text)
-		text, kb := renderDeletePage(0)
-		editMenu(cb, "✅ 已删除关键词: ["+escapeHTML(sourceLabel(kw.Source))+"] <b>"+escapeHTML(kw.Text)+"</b>\n\n"+text, kb)
+		note = "✅ 已删除关键词: [" + escapeHTML(sourceLabel(kw.Source)) + "] <b>" + escapeHTML(kw.Text) + "</b>"
 	}
+	text, kb := renderDeletePage(0)
+	editMenu(cb, note+"\n\n"+text, kb)
 }
 
 func deleteKeywordByHash(hash string) (Keyword, bool, error) {
 	if hash == "" {
 		return Keyword{}, false, nil
 	}
-	configMu.Lock()
-	idx := -1
-	var found Keyword
-	for i, kw := range config.Keywords {
-		if keywordHash(kw) == hash {
-			idx = i
-			found = kw
-			break
-		}
-	}
-	if idx < 0 {
-		configMu.Unlock()
-		return Keyword{}, false, nil
-	}
-	newKws := make(KeywordList, 0, len(config.Keywords)-1)
-	newKws = append(newKws, config.Keywords[:idx]...)
-	newKws = append(newKws, config.Keywords[idx+1:]...)
-	config.Keywords = newKws
-	configMu.Unlock()
-	if err := saveConfig(); err != nil {
-		return found, true, err
-	}
-	return found, true, nil
+	return removeKeyword(func(kw Keyword) bool { return keywordHash(kw) == hash })
 }
 
 // handleEmailMenu opens the email page without changing state. Only the
@@ -660,26 +595,20 @@ func handleEmailMenu(cb *tgCallbackQuery, args []string) {
 		return
 	}
 	switch args[0] {
-	case "on":
-		handleEmailSet(cb, true)
-	case "off":
-		handleEmailSet(cb, false)
+	case "on", "off":
+		handleEmailSet(cb, args[0] == "on")
 	default:
 		editMenu(cb, "❓ 未知的邮件操作。", backKeyboard())
 	}
 }
 
 func handleEmailSet(cb *tgCallbackQuery, enabled bool) {
-	configMu.Lock()
-	config.Email.Disabled = !enabled
-	disabled := config.Email.Disabled
-	configMu.Unlock()
-
+	disabled := !enabled
 	note := "✅ 邮件通知已开启。"
 	if disabled {
 		note = "🔕 邮件通知已关闭。"
 	}
-	if err := saveConfig(); err != nil {
+	if err := setEmailDisabled(disabled); err != nil {
 		note = "⚠️ 状态已设置，但保存配置失败: " + escapeHTML(err.Error())
 	} else {
 		log.Printf("Telegram 菜单: 邮件通知 disabled=%v", disabled)
@@ -775,26 +704,9 @@ func handlePendingInput(msg *tgMessage) bool {
 		return true
 	}
 
-	added, err := addKeyword(p.source, text)
-	srcLabel := sourceLabel(p.source)
 	display := truncateText(text, maxMenuDisplayKeyword)
-	var result string
-	switch {
-	case err != nil && added:
-		result = fmt.Sprintf("✅ 已添加关键词 [%s] <b>%s</b>，但保存配置失败: %s",
-			escapeHTML(srcLabel), escapeHTML(display), escapeHTML(err.Error()))
-	case err != nil:
-		result = "❌ 添加关键词失败: " + escapeHTML(err.Error())
-	case !added:
-		result = fmt.Sprintf("⚠️ 关键词 [%s] <b>%s</b> 已存在", escapeHTML(srcLabel), escapeHTML(display))
-	default:
-		result = fmt.Sprintf("✅ 已添加关键词: [%s] <b>%s</b>", escapeHTML(srcLabel), escapeHTML(display))
-		log.Printf("Telegram 菜单: 添加关键词 [%s] %s", srcLabel, text)
-	}
-
-	kb := &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{
-		{cbButton("🔍 查看关键词", "m:kw:0"), backButton()},
-	}}
+	result := addKeywordReply(p.source, text, display, "菜单")
+	kb := keyboardWithBack(cbButton("🔍 查看关键词", "m:kw:0"))
 	editMenuByID(msg.Chat.ID, p.messageID, result, kb)
 	return true
 }
@@ -814,9 +726,7 @@ func endUpdate() {
 }
 
 func retryUpdateKeyboard() *inlineKeyboardMarkup {
-	return &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{
-		{cbButton("🔄 重新检查", "m:chk"), backButton()},
-	}}
+	return keyboardWithBack(cbButton("🔄 重新检查", "m:chk"))
 }
 
 func startUpdateCheck(cb *tgCallbackQuery) {
@@ -831,32 +741,26 @@ func startUpdateCheck(cb *tgCallbackQuery) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		rel, err := fetchLatestRelease(ctx)
-		if err != nil {
-			text, kb := renderUpdateCheckPage(version, nil, err, "")
-			editMenuByID(chatID, messageID, text, kb)
-			return
-		}
-		available, _, availErr := updateAvailability(version, rel.TagName)
-		if availErr != nil {
-			text, kb := renderUpdateCheckPage(version, nil, availErr, "")
-			editMenuByID(chatID, messageID, text, kb)
-			return
-		}
-
-		nonce := ""
-		if available {
-			p, prepErr := prepareUpdateForChat(ctx, rel, chatID, messageID, userID)
-			if prepErr != nil {
-				text, kb := renderUpdateCheckPage(version, nil, prepErr, "")
-				editMenuByID(chatID, messageID, text, kb)
-				return
-			}
-			nonce = p.Nonce
-		}
-		text, kb := renderUpdateCheckPage(version, rel, nil, nonce)
+		rel, nonce, err := checkUpdateForMenu(ctx, chatID, messageID, userID)
+		text, kb := renderUpdateCheckPage(version, rel, err, nonce)
 		editMenuByID(chatID, messageID, text, kb)
 	}()
+}
+
+func checkUpdateForMenu(ctx context.Context, chatID int64, messageID int, userID int64) (*ReleaseInfo, string, error) {
+	rel, err := fetchLatestRelease(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	available, _, err := updateAvailability(version, rel.TagName)
+	if err != nil || !available {
+		return rel, "", err
+	}
+	p, err := prepareUpdateForChat(ctx, rel, chatID, messageID, userID)
+	if err != nil {
+		return nil, "", err
+	}
+	return rel, p.Nonce, nil
 }
 
 func startUpdateInstall(cb *tgCallbackQuery, nonce string) {

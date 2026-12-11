@@ -73,6 +73,13 @@ func main() {
 	cronExpr := config.RSS.Cron
 	configMu.RUnlock()
 
+	runScheduledCheck := func() {
+		log.Println("开始执行 RSS 监控任务...")
+		if err := checkRSS(); err != nil {
+			log.Printf("RSS 监控任务执行失败: %v", err)
+		}
+	}
+
 	// 根据配置选择调度模式
 	if interval > 0 {
 		log.Printf("RSS 监控服务已启动，每 %d 秒执行一次", interval)
@@ -80,21 +87,12 @@ func main() {
 		defer ticker.Stop()
 
 		for range ticker.C {
-			log.Println("开始执行 RSS 监控任务...")
-			if err := checkRSS(); err != nil {
-				log.Printf("RSS 监控任务执行失败: %v", err)
-			}
+			runScheduledCheck()
 		}
 	} else if cronExpr != "" {
 		log.Printf("RSS 监控服务已启动，定时规则: %s", cronExpr)
 		c := cron.New()
-		_, err := c.AddFunc(cronExpr, func() {
-			log.Println("开始执行 RSS 监控任务...")
-			if err := checkRSS(); err != nil {
-				log.Printf("RSS 监控任务执行失败: %v", err)
-			}
-		})
-		if err != nil {
+		if _, err := c.AddFunc(cronExpr, runScheduledCheck); err != nil {
 			log.Fatalf("添加定时任务失败: %v", err)
 		}
 
