@@ -132,29 +132,8 @@ func cacheCount() int {
 
 // matchKeywords 匹配关键词（大小写不敏感；空格分隔的词组需全部出现）
 func matchKeywords(title, description string, keywordTexts []string) []string {
-	var matched []string
-	titleLower := strings.ToLower(title)
-	descLower := strings.ToLower(description)
-	for _, keyword := range keywordTexts {
-		if keyword == "" {
-			continue
-		}
-		parts := strings.Fields(strings.ToLower(keyword))
-		if len(parts) == 0 {
-			continue
-		}
-		allMatch := true
-		for _, part := range parts {
-			if !strings.Contains(titleLower, part) && !strings.Contains(descLower, part) {
-				allMatch = false
-				break
-			}
-		}
-		if allMatch {
-			matched = append(matched, keyword)
-		}
-	}
-	return matched
+	matcher := rssMatcher{keywords: compileRSSKeywords(keywordTexts)}
+	return matcher.match(title, description)
 }
 
 // checkRSS 检查所有 RSS 源
@@ -207,6 +186,7 @@ func checkRSS() error {
 
 		log.Printf("%s 解析到 %d 条 RSS 项", feed.Name, len(rss.Channel.Items))
 
+		var matcher *rssMatcher
 		for _, item := range rss.Channel.Items {
 			cacheKey := feed.ID + ":" + item.GUID
 
@@ -228,7 +208,10 @@ func checkRSS() error {
 
 			totalProcessed++
 
-			matchedKeywords := matchKeywords(item.Title, item.Description, feedKeywordTexts)
+			if matcher == nil {
+				matcher = newRSSMatcher(feedKeywordTexts)
+			}
+			matchedKeywords := matcher.match(item.Title, item.Description)
 
 			if len(matchedKeywords) > 0 {
 				log.Printf("[%s] 匹配到关键词 [%s]: %s", feed.Name, strings.Join(matchedKeywords, ", "), item.Title)
