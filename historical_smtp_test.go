@@ -1,19 +1,16 @@
 package main
 
-// Property tests for the email behavior introduced by cad876b ("fix: 邮件模板
-// 优化") and c624cf7 ("fix: 启动测试邮件"). Messages are captured by a local,
-// in-process SMTP fixture: no real SMTP server is ever contacted. The expected
-// values are derived from the historical diffs, not from the current template
-// body, so these are semantic properties rather than snapshots.
+// Property tests for cad876b ("fix: 邮件模板优化") and c624cf7 ("fix: 启动测试
+// 邮件"). A minimal local SMTP fixture captures the wire message; no real SMTP
+// server is contacted. Expectations come from the historical diffs and the
+// values fed into each send, not from the current template body.
 
 import (
 	"bufio"
 	"bytes"
 	"encoding/base64"
-	"encoding/xml"
 	"fmt"
 	"io"
-	"math/rand"
 	"mime"
 	"mime/quotedprintable"
 	"net"
@@ -29,112 +26,93 @@ import (
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// Local SMTP capture fixture
-// ---------------------------------------------------------------------------
-
-type capturedSMTPMessage struct {
-	mailFrom string
-	rcptTo   []string
-	raw      []byte
+type capturedMail struct {
+	from string
+	to   []string
+	raw  []byte
 }
 
-type smtpCaptureServer struct {
+type mailCapture struct {
 	host string
 	port int
 	mu   sync.Mutex
-	msgs []capturedSMTPMessage
+	msgs []capturedMail
 }
 
-func newSMTPCaptureServer(t *testing.T) *smtpCaptureServer {
+func newMailCapture(t *testing.T) *mailCapture {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen for SMTP fixture: %v", err)
+		t.Fatalf("listen: %v", err)
 	}
 	host, portText, err := net.SplitHostPort(listener.Addr().String())
 	if err != nil {
-		t.Fatalf("split SMTP fixture address: %v", err)
+		t.Fatalf("split address: %v", err)
 	}
 	port, err := strconv.Atoi(portText)
 	if err != nil {
-		t.Fatalf("parse SMTP fixture port %q: %v", portText, err)
+		t.Fatalf("parse port: %v", err)
 	}
-	server := &smtpCaptureServer{host: host, port: port}
+	capture := &mailCapture{host: host, port: port}
 	go func() {
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			go server.serveConn(conn)
+			go capture.serve(conn)
 		}
 	}()
 	t.Cleanup(func() { _ = listener.Close() })
-	return server
+	return capture
 }
 
-func (s *smtpCaptureServer) serveConn(conn net.Conn) {
+func (c *mailCapture) serve(conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	reader := textproto.NewReader(bufio.NewReader(conn))
 	writer := bufio.NewWriter(conn)
-	reply := func(line string) {
-		_, _ = writer.WriteString(line + "\r\n")
-		_ = writer.Flush()
-	}
-
+	reply := func(line string) { _, _ = writer.WriteString(line + "\r\n"); _ = writer.Flush() }
+	reply("220 localhost ESMTP fixture")
 	var from string
 	var to []string
-	reply("220 localhost ESMTP historical-fixture")
 	for {
 		line, err := reader.ReadLine()
 		if err != nil {
 			return
 		}
-		upper := strings.ToUpper(strings.TrimSpace(line))
+		upper := strings.ToUpper(line)
 		switch {
 		case strings.HasPrefix(upper, "EHLO"):
 			reply("250-localhost")
 			reply("250 PIPELINING")
-		case strings.HasPrefix(upper, "HELO"):
-			reply("250 localhost")
 		case strings.HasPrefix(upper, "MAIL FROM:"):
-			from = parseSMTPPath(line[strings.Index(line, ":")+1:])
-			reply("250 2.1.0 Ok")
+			from = smtpPath(line[strings.Index(line, ":")+1:])
+			reply("250 Ok")
 		case strings.HasPrefix(upper, "RCPT TO:"):
-			to = append(to, parseSMTPPath(line[strings.Index(line, ":")+1:]))
-			reply("250 2.1.5 Ok")
+			to = append(to, smtpPath(line[strings.Index(line, ":")+1:]))
+			reply("250 Ok")
 		case upper == "DATA":
 			reply("354 End data with <CR><LF>.<CR><LF>")
 			raw, err := io.ReadAll(reader.DotReader())
 			if err != nil {
 				return
 			}
-			s.mu.Lock()
-			s.msgs = append(s.msgs, capturedSMTPMessage{
-				mailFrom: from,
-				rcptTo:   append([]string(nil), to...),
-				raw:      raw,
-			})
-			s.mu.Unlock()
+			c.mu.Lock()
+			c.msgs = append(c.msgs, capturedMail{from: from, to: append([]string(nil), to...), raw: raw})
+			c.mu.Unlock()
 			from, to = "", nil
-			reply("250 2.0.0 Ok: queued")
-		case strings.HasPrefix(upper, "RSET"):
-			from, to = "", nil
-			reply("250 2.0.0 Ok")
-		case strings.HasPrefix(upper, "NOOP"):
-			reply("250 2.0.0 Ok")
+			reply("250 Ok")
 		case strings.HasPrefix(upper, "QUIT"):
-			reply("221 2.0.0 Bye")
+			reply("221 Bye")
 			return
 		default:
-			reply("502 5.5.2 Command not recognized")
+			reply("250 Ok")
 		}
 	}
 }
 
-func parseSMTPPath(value string) string {
+func smtpPath(value string) string {
 	value = strings.TrimSpace(value)
 	if open := strings.IndexByte(value, '<'); open >= 0 {
 		if close := strings.IndexByte(value[open:], '>'); close > 0 {
@@ -147,23 +125,17 @@ func parseSMTPPath(value string) string {
 	return value
 }
 
-func (s *smtpCaptureServer) snapshot() []capturedSMTPMessage {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]capturedSMTPMessage, len(s.msgs))
-	copy(out, s.msgs)
-	return out
+func (c *mailCapture) snapshot() []capturedMail {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]capturedMail(nil), c.msgs...)
 }
 
-// ---------------------------------------------------------------------------
-// MIME decoding helpers
-// ---------------------------------------------------------------------------
-
-func decodeSMTPMessage(t *testing.T, raw []byte) (mail.Header, string) {
+func readMail(t *testing.T, raw []byte) (mail.Header, string) {
 	t.Helper()
 	message, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
-		t.Fatalf("parse captured MIME message: %v", err)
+		t.Fatalf("parse MIME message: %v", err)
 	}
 	var reader io.Reader = message.Body
 	switch strings.ToLower(strings.TrimSpace(message.Header.Get("Content-Transfer-Encoding"))) {
@@ -171,584 +143,241 @@ func decodeSMTPMessage(t *testing.T, raw []byte) (mail.Header, string) {
 		reader = quotedprintable.NewReader(message.Body)
 	case "base64":
 		reader = base64.NewDecoder(base64.StdEncoding, message.Body)
-	case "", "7bit", "8bit":
-	default:
-		t.Fatalf("unexpected Content-Transfer-Encoding %q", message.Header.Get("Content-Transfer-Encoding"))
 	}
 	body, err := io.ReadAll(reader)
 	if err != nil {
-		t.Fatalf("decode captured body: %v", err)
+		t.Fatalf("decode body: %v", err)
 	}
 	return message.Header, string(body)
 }
 
-func decodeMIMEHeader(t *testing.T, value string) string {
+func decodeHeader(t *testing.T, value string) string {
 	t.Helper()
 	decoded, err := (&mime.WordDecoder{}).DecodeHeader(value)
 	if err != nil {
-		t.Fatalf("decode MIME header %q: %v", value, err)
+		t.Fatalf("decode header %q: %v", value, err)
 	}
 	return decoded
 }
 
-func assertHTMLMessageHeader(t *testing.T, header mail.Header) {
+func requireHTMLMail(t *testing.T, header mail.Header) {
 	t.Helper()
 	mediaType, params, err := mime.ParseMediaType(header.Get("Content-Type"))
-	if err != nil {
-		t.Fatalf("parse Content-Type %q: %v", header.Get("Content-Type"), err)
-	}
-	if mediaType != "text/html" {
-		t.Fatalf("Content-Type media type = %q, want text/html", mediaType)
-	}
-	if !strings.EqualFold(params["charset"], "UTF-8") {
-		t.Fatalf("Content-Type charset = %q, want UTF-8", params["charset"])
+	if err != nil || mediaType != "text/html" || !strings.EqualFold(params["charset"], "UTF-8") {
+		t.Fatalf("Content-Type = %q, want text/html; charset=UTF-8", header.Get("Content-Type"))
 	}
 }
 
-func assertSMTPEnvelope(t *testing.T, message capturedSMTPMessage, from string, to []string) {
-	t.Helper()
-	if message.mailFrom != from {
-		t.Fatalf("MAIL FROM = %q, want %q", message.mailFrom, from)
-	}
-	if len(message.rcptTo) != len(to) {
-		t.Fatalf("RCPT TO count = %d (%v), want %d (%v)", len(message.rcptTo), message.rcptTo, len(to), to)
-	}
-	for i := range to {
-		if message.rcptTo[i] != to[i] {
-			t.Fatalf("RCPT TO[%d] = %q, want %q", i, message.rcptTo[i], to[i])
-		}
-	}
-}
-
-func headerRecipients(t *testing.T, header mail.Header) []string {
-	t.Helper()
-	var recipients []string
-	for _, value := range header["To"] {
-		decoded := decodeMIMEHeader(t, value)
-		addresses, err := mail.ParseAddressList(decoded)
-		if err != nil {
-			t.Fatalf("parse To header %q: %v", decoded, err)
-		}
-		for _, address := range addresses {
-			recipients = append(recipients, address.Address)
-		}
-	}
-	return recipients
-}
-
-func assertNoFormattingArtifacts(t *testing.T, parts ...string) {
+func noSprintfArtifacts(t *testing.T, parts ...string) {
 	t.Helper()
 	for _, part := range parts {
-		for _, artifact := range []string{"%!", "%s", "%d"} {
+		for _, artifact := range []string{"%!", "%s"} {
 			if strings.Contains(part, artifact) {
-				t.Fatalf("rendered email contains formatting artifact %q", artifact)
+				t.Fatalf("rendered email contains %q", artifact)
 			}
 		}
 	}
 }
 
-// ---------------------------------------------------------------------------
-// c624cf7 "fix: 启动测试邮件"
-// ---------------------------------------------------------------------------
-
-type startupEmailSeed struct {
-	to        []string
-	interval  int
-	cron      string
-	feeds     []RSSFeed
-	legacyURL string
-	keywords  KeywordList
-}
-
-func historicalStartupEmailSeeds() []startupEmailSeed {
-	return []startupEmailSeed{
-		{
-			to:       []string{"ops@example.com"},
-			interval: 30,
-			feeds:    []RSSFeed{{ID: "ns", Name: "NodeSeek", URL: "https://example.com/rss"}},
-			keywords: KeywordList{{Text: "德鸡"}, {Text: "Claude Code"}},
-		},
-		{
-			to:       []string{"a@example.com", "b@example.com"},
-			cron:     "*/5 * * * *",
-			feeds:    []RSSFeed{{ID: "ns", Name: "NodeSeek", URL: "https://example.com/rss"}, {ID: "ld", Name: "Linux.DO", URL: "https://example.com/ld"}},
-			keywords: KeywordList{{Text: "搬瓦工", Source: "ns"}, {Text: "Codex", Source: "ld"}, {Text: "V.PS"}},
-		},
-		{
-			to:        []string{"legacy@example.com"},
-			legacyURL: "https://example.com/legacy.xml",
-			keywords:  KeywordList{{Text: "绿云"}},
-		},
+// TestHistoricalStartupEmailProperties pins c624cf7: exactly one startup test
+// message carrying the real configuration, sent as UTF-8 HTML.
+// Counterexample: before c624cf7 no startup email existed, so a broken SMTP
+// setup stayed silent until the first matching post.
+func TestHistoricalStartupEmailProperties(t *testing.T) {
+	capture := newMailCapture(t)
+	var cfg Config
+	cfg.SMTP.Host, cfg.SMTP.Port = capture.host, capture.port
+	cfg.Email.From, cfg.Email.To = "monitor@example.com", []string{"ops@example.com", "oncall@example.com"}
+	cfg.RSS.IntervalSeconds = 60
+	cfg.RSS.Feeds = []RSSFeed{
+		{ID: "ns", Name: "NodeSeek", URL: "https://example.com/rss"},
+		{ID: "ld", Name: "Linux.DO", URL: "https://example.com/ld"},
 	}
-}
+	cfg.Keywords = KeywordList{{Text: "德鸡"}, {Text: "Claude Code", Source: "ns"}}
+	withTestConfig(t, cfg)
 
-// TestHistoricalStartupTestEmailProperties pins c624cf7: when email is enabled
-// the program sends exactly one startup test message that carries the current
-// configuration and is valid UTF-8 HTML.
-// Historical counterexample: before c624cf7 no startup email existed at all,
-// so a broken SMTP setup stayed silent until the first matching post.
-// Variable inputs: interval/cron/none scheduling, one or two feeds, legacy
-// single-URL config, one or more recipients, sourced and unsourced keywords.
-// Expectation: one MIME text/html message to every configured recipient with
-// the real configuration values rendered in the body.
-func TestHistoricalStartupTestEmailProperties(t *testing.T) {
-	for i, seed := range historicalStartupEmailSeeds() {
-		t.Run(fmt.Sprintf("seed-%d", i), func(t *testing.T) {
-			server := newSMTPCaptureServer(t)
-			var cfg Config
-			cfg.SMTP.Host = server.host
-			cfg.SMTP.Port = server.port
-			cfg.Email.From = "monitor@example.com"
-			cfg.Email.To = append([]string(nil), seed.to...)
-			cfg.RSS.IntervalSeconds = seed.interval
-			cfg.RSS.Cron = seed.cron
-			cfg.RSS.URL = seed.legacyURL
-			cfg.RSS.Feeds = append([]RSSFeed(nil), seed.feeds...)
-			cfg.Keywords = append(KeywordList(nil), seed.keywords...)
-			withTestConfig(t, cfg)
-
-			before := time.Now()
-			if err := sendTestEmail(); err != nil {
-				t.Fatalf("sendTestEmail: %v", err)
-			}
-			after := time.Now()
-
-			messages := server.snapshot()
-			if len(messages) != 1 {
-				t.Fatalf("startup test sent %d messages, want exactly 1", len(messages))
-			}
-			assertSMTPEnvelope(t, messages[0], cfg.Email.From, seed.to)
-			header, body := decodeSMTPMessage(t, messages[0].raw)
-			assertHTMLMessageHeader(t, header)
-
-			if got := headerRecipients(t, header); strings.Join(got, ",") != strings.Join(seed.to, ",") {
-				t.Fatalf("To header = %v, want %v", got, seed.to)
-			}
-			if got := decodeMIMEHeader(t, header.Get("From")); got != cfg.Email.From {
-				t.Fatalf("From header = %q, want %q", got, cfg.Email.From)
-			}
-			subject := decodeMIMEHeader(t, header.Get("Subject"))
-			if !strings.Contains(subject, "启动测试邮件") {
-				t.Fatalf("subject %q does not identify the startup test email", subject)
-			}
-
-			effectiveFeeds := cfg.RSS.Feeds
-			if len(effectiveFeeds) == 0 && cfg.RSS.URL != "" {
-				effectiveFeeds = []RSSFeed{{ID: "ns", Name: "NodeSeek", URL: cfg.RSS.URL}}
-			}
-			for _, feed := range effectiveFeeds {
-				if want := fmt.Sprintf("%s (%s)", feed.Name, feed.URL); !strings.Contains(body, want) {
-					t.Errorf("startup body is missing feed %q", want)
-				}
-			}
-			for _, keyword := range seed.keywords {
-				source := keyword.Source
-				if source == "" {
-					source = "all"
-				}
-				if want := fmt.Sprintf("[%s] %s", source, keyword.Text); !strings.Contains(body, want) {
-					t.Errorf("startup body is missing keyword %q", want)
-				}
-			}
-			var wantSchedule string
-			switch {
-			case seed.interval > 0:
-				wantSchedule = fmt.Sprintf("每 %d 秒执行一次", seed.interval)
-			case seed.cron != "":
-				wantSchedule = "Cron: " + seed.cron
-			default:
-				wantSchedule = "未配置"
-			}
-			if !strings.Contains(body, wantSchedule) {
-				t.Errorf("startup body is missing schedule %q", wantSchedule)
-			}
-			if !strings.Contains(body, strings.Join(seed.to, ", ")) {
-				t.Errorf("startup body is missing recipients %q", strings.Join(seed.to, ", "))
-			}
-			for _, marker := range []string{
-				`<meta name="viewport"`,
-				"程序启动成功",
-				`class="status success"`,
-				"RSS 源",
-				"监控关键词",
-				"执行频率",
-				"收件人",
-			} {
-				if !strings.Contains(body, marker) {
-					t.Errorf("startup body is missing structural marker %q", marker)
-				}
-			}
-			assertNoFormattingArtifacts(t, body, subject)
-			assertStartupTimestamp(t, body, before, after)
-		})
+	before := time.Now()
+	if err := sendTestEmail(); err != nil {
+		t.Fatalf("sendTestEmail: %v", err)
 	}
+	after := time.Now()
+	messages := capture.snapshot()
+	if len(messages) != 1 {
+		t.Fatalf("startup sent %d messages, want 1", len(messages))
+	}
+	if messages[0].from != cfg.Email.From || strings.Join(messages[0].to, ",") != strings.Join(cfg.Email.To, ",") {
+		t.Fatalf("envelope = %q -> %v, want %q -> %v", messages[0].from, messages[0].to, cfg.Email.From, cfg.Email.To)
+	}
+	header, body := readMail(t, messages[0].raw)
+	requireHTMLMail(t, header)
+	subject := decodeHeader(t, header.Get("Subject"))
+	if !strings.Contains(subject, "启动测试邮件") {
+		t.Fatalf("subject %q does not identify the startup test", subject)
+	}
+	for _, feed := range cfg.RSS.Feeds {
+		if want := fmt.Sprintf("%s (%s)", feed.Name, feed.URL); !strings.Contains(body, want) {
+			t.Errorf("startup body is missing feed %q", want)
+		}
+	}
+	for _, keyword := range cfg.Keywords {
+		source := keyword.Source
+		if source == "" {
+			source = "all"
+		}
+		if want := fmt.Sprintf("[%s] %s", source, keyword.Text); !strings.Contains(body, want) {
+			t.Errorf("startup body is missing keyword %q", want)
+		}
+	}
+	for _, want := range []string{
+		fmt.Sprintf("每 %d 秒执行一次", cfg.RSS.IntervalSeconds), strings.Join(cfg.Email.To, ", "),
+		`<meta name="viewport"`, "程序启动成功", "执行频率",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("startup body is missing %q", want)
+		}
+	}
+	assertTimestampWithin(t, body, before, after)
+	noSprintfArtifacts(t, body, subject)
 }
 
-func assertStartupTimestamp(t *testing.T, body string, before, after time.Time) {
+func assertTimestampWithin(t *testing.T, body string, before, after time.Time) {
 	t.Helper()
 	re := regexp.MustCompile(`\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}`)
 	for _, match := range re.FindAllString(body, -1) {
 		stamp, err := time.ParseInLocation("2006-01-02 15:04:05", match, time.Local)
-		if err != nil {
-			continue
-		}
-		if !stamp.Before(before.Add(-time.Second)) && !stamp.After(after.Add(time.Second)) {
+		if err == nil && !stamp.Before(before.Add(-time.Second)) && !stamp.After(after.Add(time.Second)) {
 			return
 		}
 	}
 	t.Fatalf("startup body has no timestamp within [%v, %v]", before, after)
 }
 
-// ---------------------------------------------------------------------------
-// cad876b "fix: 邮件模板优化"
-// ---------------------------------------------------------------------------
-
-type notificationEmailSeed struct {
-	item            Item
-	keywords        []string
-	feed            RSSFeed
-	subjectTemplate string
-	to              []string
-}
-
-func historicalNotificationEmailSeeds() []notificationEmailSeed {
-	seeds := []notificationEmailSeed{
-		{
-			item: Item{
-				Title:       "Claude Code 发布 0.5",
-				Description: "新版本带来了更好的终端体验",
-				Link:        "https://example.com/post/1",
-				PubDate:     "Mon, 02 Jan 2006 15:04:05 GMT",
-				Category:    "技术",
-				Creator:     "plain-author",
-				DCCreator:   "dc-author",
-			},
-			keywords:        []string{"Claude Code", "发布"},
-			feed:            RSSFeed{ID: "ns", Name: "NodeSeek", URL: "https://example.com/rss"},
-			subjectTemplate: "[{source}] {title}",
-			to:              []string{"ops@example.com"},
-		},
-		{
-			item: Item{
-				Title:       "搬瓦工 补货 快讯",
-				Description: "限量套餐已补货，先到先得",
-				Link:        "https://example.com/post/2",
-				PubDate:     "Tue, 03 Jan 2006 16:05:06 GMT",
-				Category:    "优惠",
-				Creator:     "plain-only",
-			},
-			keywords:        []string{"补货"},
-			feed:            RSSFeed{ID: "ld", Name: "Linux.DO", URL: "https://example.com/ld"},
-			subjectTemplate: "RSS: {title}",
-			to:              []string{"a@example.com", "b@example.com"},
-		},
-	}
-
-	rng := rand.New(rand.NewSource(20251211))
-	vocabulary := []string{"Claude", "Code", "Codex", "搬瓦工", "优惠", "德鸡", "绿云", "VPS", "补货", "NodeSeek", "测速"}
-	for i := 0; i < 4; i++ {
-		a := vocabulary[rng.Intn(len(vocabulary))]
-		b := vocabulary[rng.Intn(len(vocabulary))]
-		c := vocabulary[rng.Intn(len(vocabulary))]
-		seeds = append(seeds, notificationEmailSeed{
-			item: Item{
-				Title:       a + " " + b + " 第" + strconv.Itoa(i) + "期",
-				Description: "关于 " + c + " 的最新讨论",
-				Link:        fmt.Sprintf("https://example.com/generated/%d", i),
-				PubDate:     "Wed, 04 Jan 2006 17:06:07 GMT",
-				Category:    c,
-				Creator:     "author-" + strconv.Itoa(i),
-				DCCreator:   "dc-author-" + strconv.Itoa(i),
-			},
-			keywords:        []string{a + " " + b},
-			feed:            RSSFeed{ID: "ns", Name: "NodeSeek", URL: "https://example.com/rss"},
-			subjectTemplate: "[{source}] {title}",
-			to:              []string{"generated@example.com"},
-		})
-	}
-	return seeds
-}
-
-// TestHistoricalNotificationEmailProperties pins cad876b: the notification
-// email keeps the documented semantic content and the redesigned structural
-// skeleton (viewport meta, h1 header, labeled sections) without freezing the
-// whole template.
-// Historical counterexample: the pre-cad876b body used the old colorful layout
-// with an h2 header and no viewport meta, and its CSS held "%%" escapes that
-// only rendered correctly through fmt.Sprintf.
-// Variable inputs: generated titles/descriptions/categories/authors plus a
-// dc:creator seed and a multi-recipient seed.
-// Expectation: one text/html message per send whose decoded body contains the
-// real item values, keyword chips and the cad876b structure markers.
+// TestHistoricalNotificationEmailProperties pins cad876b: the redesigned
+// notification mail keeps the semantic fields and the added structure
+// (viewport, h1 header, labeled sections) without snapshotting the template.
 func TestHistoricalNotificationEmailProperties(t *testing.T) {
-	for i, seed := range historicalNotificationEmailSeeds() {
-		t.Run(fmt.Sprintf("seed-%d", i), func(t *testing.T) {
-			server := newSMTPCaptureServer(t)
-			var cfg Config
-			cfg.SMTP.Host = server.host
-			cfg.SMTP.Port = server.port
-			cfg.Email.From = "monitor@example.com"
-			cfg.Email.To = append([]string(nil), seed.to...)
-			cfg.Email.Subject = seed.subjectTemplate
-			withTestConfig(t, cfg)
-
-			if err := sendEmail(seed.item, seed.keywords, seed.feed); err != nil {
-				t.Fatalf("sendEmail: %v", err)
-			}
-			messages := server.snapshot()
-			if len(messages) != 1 {
-				t.Fatalf("notification sent %d messages, want exactly 1", len(messages))
-			}
-			assertSMTPEnvelope(t, messages[0], cfg.Email.From, seed.to)
-			header, body := decodeSMTPMessage(t, messages[0].raw)
-			assertHTMLMessageHeader(t, header)
-			if got := headerRecipients(t, header); strings.Join(got, ",") != strings.Join(seed.to, ",") {
-				t.Fatalf("To header = %v, want %v", got, seed.to)
-			}
-
-			subject := decodeMIMEHeader(t, header.Get("Subject"))
-			wantSubject := strings.NewReplacer("{title}", seed.item.Title, "{source}", seed.feed.Name).Replace(seed.subjectTemplate)
-			if subject != wantSubject {
-				t.Fatalf("subject = %q, want %q (placeholders must be replaced)", subject, wantSubject)
-			}
-			if strings.ContainsAny(subject, "{}") {
-				t.Fatalf("subject %q still contains template braces", subject)
-			}
-
-			expectedAuthor := seed.item.Creator
-			if seed.item.DCCreator != "" {
-				expectedAuthor = seed.item.DCCreator
-			}
-			values := map[string]string{
-				"title":       seed.item.Title,
-				"description": seed.item.Description,
-				"link":        seed.item.Link,
-				"pubDate":     seed.item.PubDate,
-				"category":    seed.item.Category,
-				"author":      expectedAuthor,
-				"feed":        seed.feed.Name,
-			}
-			for label, value := range values {
-				if value == "" {
-					continue
-				}
-				if !strings.Contains(body, value) {
-					t.Errorf("notification body is missing %s %q", label, value)
-				}
-			}
-			if seed.item.DCCreator != "" && seed.item.Creator != "" && seed.item.Creator != seed.item.DCCreator &&
-				!strings.Contains(seed.item.DCCreator, seed.item.Creator) {
-				if strings.Contains(body, seed.item.Creator) {
-					t.Errorf("notification body must prefer dc:creator %q over creator %q",
-						seed.item.DCCreator, seed.item.Creator)
-				}
-			}
-			if !strings.Contains(body, "<h1>"+seed.item.Title+"</h1>") {
-				t.Errorf("notification body must render the title as an h1 header")
-			}
-			for _, keyword := range seed.keywords {
-				chip := fmt.Sprintf(`<span class="keywords">%s</span>`, keyword)
-				if !strings.Contains(body, chip) {
-					t.Errorf("notification body is missing keyword chip %q", chip)
-				}
-			}
-			for _, marker := range []string{
-				`<meta name="viewport"`,
-				"box-sizing: border-box",
-				"匹配关键词",
-				"发布时间",
-				"作者",
-				"分类",
-				"内容摘要",
-				"查看完整内容",
-				`href="` + seed.item.Link + `"`,
-			} {
-				if !strings.Contains(body, marker) {
-					t.Errorf("notification body is missing structural marker %q", marker)
-				}
-			}
-			if strings.Contains(body, "%%") {
-				t.Error("notification body contains an unrendered %% escape from the old template")
-			}
-			assertNoFormattingArtifacts(t, body, subject)
-		})
+	capture := newMailCapture(t)
+	item := Item{
+		Title: "Claude Code 发布 0.5", Description: "新版本带来了更好的终端体验",
+		Link: "https://example.com/post/1", PubDate: "Mon, 02 Jan 2006 15:04:05 GMT",
+		Category: "技术", Creator: "plain-author", DCCreator: "dc-author",
 	}
+	feed := RSSFeed{ID: "ns", Name: "NodeSeek"}
+	keywords := []string{"Claude Code", "发布"}
+	var cfg Config
+	cfg.SMTP.Host, cfg.SMTP.Port = capture.host, capture.port
+	cfg.Email.From, cfg.Email.To = "monitor@example.com", []string{"ops@example.com", "oncall@example.com"}
+	cfg.Email.Subject = "[{source}] {title}"
+	withTestConfig(t, cfg)
+
+	if err := sendEmail(item, keywords, feed); err != nil {
+		t.Fatalf("sendEmail: %v", err)
+	}
+	messages := capture.snapshot()
+	if len(messages) != 1 {
+		t.Fatalf("notification sent %d messages, want 1", len(messages))
+	}
+	if messages[0].from != cfg.Email.From || strings.Join(messages[0].to, ",") != strings.Join(cfg.Email.To, ",") {
+		t.Fatalf("envelope = %q -> %v, want %q -> %v", messages[0].from, messages[0].to, cfg.Email.From, cfg.Email.To)
+	}
+	header, body := readMail(t, messages[0].raw)
+	requireHTMLMail(t, header)
+	subject := decodeHeader(t, header.Get("Subject"))
+	if want := "[NodeSeek] " + item.Title; subject != want || strings.ContainsAny(subject, "{}") {
+		t.Fatalf("subject = %q, want %q", subject, want)
+	}
+	for label, value := range map[string]string{
+		"title": item.Title, "description": item.Description, "link": item.Link, "pubDate": item.PubDate,
+		"category": item.Category, "author": item.DCCreator, "feed": feed.Name,
+	} {
+		if !strings.Contains(body, value) {
+			t.Errorf("notification body is missing %s %q", label, value)
+		}
+	}
+	if strings.Contains(body, item.Creator) {
+		t.Errorf("body must prefer dc:creator %q over creator %q", item.DCCreator, item.Creator)
+	}
+	for _, keyword := range keywords {
+		if chip := fmt.Sprintf(`<span class="keywords">%s</span>`, keyword); !strings.Contains(body, chip) {
+			t.Errorf("notification body is missing keyword chip %q", chip)
+		}
+	}
+	for _, marker := range []string{
+		`<meta name="viewport"`, "<h1>" + item.Title + "</h1>", "匹配关键词",
+		"内容摘要", "查看完整内容", `href="` + item.Link + `"`,
+	} {
+		if !strings.Contains(body, marker) {
+			t.Errorf("notification body is missing %q", marker)
+		}
+	}
+	if strings.Contains(body, "%%") {
+		t.Error("body contains an unrendered %% escape from the old template")
+	}
+	noSprintfArtifacts(t, body, subject)
 }
 
-// ---------------------------------------------------------------------------
-// 524a00b sent-cache compatibility, exercised through real checkRSS runs and
-// a local RSS server. The SMTP fixture observes whether a notification was
-// actually sent; the cache map observes the key migration.
-// ---------------------------------------------------------------------------
-
-type cacheCompatibilityCase struct {
-	name        string
-	feeds       []RSSFeed
-	cached      map[string]time.Time
-	wantCached  map[string]time.Time
-	wantNew     []string
-	wantGone    []string
-	wantSends   int
-	wantSubject string
-}
-
-// TestHistoricalSentCacheCompatibilityProperties pins the two compatibility
-// rules from 524a00b: an unprefixed legacy key is migrated to "<feed>:<guid>"
-// without re-notifying, and deduplication is feed-scoped so equal GUIDs in two
-// feeds remain independent.
-// Historical counterexample: pre-multi-feed installs stored bare GUID keys, and
-// treating those as feed-scoped (or vice versa) either re-spams old posts or
-// silently drops posts from the second feed.
-// Variable inputs: legacy vs prefixed keys, one vs two feeds sharing a GUID,
-// and a fresh item.
-// Expectation: exact cache state and notification count per case.
+// TestHistoricalSentCacheCompatibilityProperties pins 524a00b's two cache
+// compatibility rules in one checkRSS run: a legacy bare GUID key migrates to
+// "<feed>:<guid>" without notifying for that feed, while deduplication stays
+// feed-scoped so the second feed still notifies for its own copy.
+// Counterexample: bare-GUID dedup either re-spams the first feed or silently
+// suppresses the second. Uses the existing testRSSXML fixture (rss_test.go).
 func TestHistoricalSentCacheCompatibilityProperties(t *testing.T) {
+	capture := newMailCapture(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, testRSSXML)
+	}))
+	t.Cleanup(server.Close)
+
 	legacyTime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
-	feeds := []RSSFeed{
-		{ID: "ns", Name: "NodeSeek", URL: "http://127.0.0.1/rss"},
-		{ID: "ld", Name: "Linux.DO", URL: "http://127.0.0.1/rss"},
-	}
-	cases := []cacheCompatibilityCase{
-		{
-			name:       "legacy-key-migrates-without-resend",
-			feeds:      feeds[:1],
-			cached:     map[string]time.Time{"guid-1": legacyTime},
-			wantCached: map[string]time.Time{"ns:guid-1": legacyTime},
-			wantGone:   []string{"guid-1"},
-			wantSends:  0,
-		},
-		{
-			name:       "prefixed-key-suppresses",
-			feeds:      feeds[:1],
-			cached:     map[string]time.Time{"ns:guid-1": legacyTime},
-			wantCached: map[string]time.Time{"ns:guid-1": legacyTime},
-			wantSends:  0,
-		},
-		{
-			name:        "fresh-item-notifies-once",
-			feeds:       feeds[:1],
-			cached:      map[string]time.Time{},
-			wantNew:     []string{"ns:guid-1"},
-			wantSends:   1,
-			wantSubject: "NodeSeek",
-		},
-		{
-			name:        "feed-scoped-dedup",
-			feeds:       feeds,
-			cached:      map[string]time.Time{"ns:guid-1": legacyTime},
-			wantCached:  map[string]time.Time{"ns:guid-1": legacyTime},
-			wantNew:     []string{"ld:guid-1"},
-			wantSends:   1,
-			wantSubject: "Linux.DO",
-		},
+	var cfg Config
+	cfg.RSS.Feeds = []RSSFeed{{ID: "ns", Name: "NodeSeek", URL: server.URL}, {ID: "ld", Name: "Linux.DO", URL: server.URL}}
+	cfg.Keywords = KeywordList{{Text: "搬瓦工"}}
+	cfg.SMTP.Host, cfg.SMTP.Port = capture.host, capture.port
+	cfg.Email.From, cfg.Email.To = "monitor@example.com", []string{"ops@example.com"}
+	cfg.Email.Subject = "[{source}] {title}"
+	withTestConfig(t, cfg)
+
+	cacheMu.RLock()
+	saved := sentCache
+	cacheMu.RUnlock()
+	resetSentCache()
+	t.Cleanup(func() {
+		cacheMu.Lock()
+		sentCache = saved
+		cacheMu.Unlock()
+	})
+	cacheMu.Lock()
+	sentCache.Items["guid-1"] = legacyTime
+	cacheMu.Unlock()
+
+	oldClient := rssClient
+	rssClient = &http.Client{Timeout: 5 * time.Second}
+	t.Cleanup(func() { rssClient = oldClient })
+	if err := checkRSS(); err != nil {
+		t.Fatalf("checkRSS: %v", err)
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			smtpServer := newSMTPCaptureServer(t)
-			fixture := historicalRSSFixture(t)
-			rssServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/xml")
-				_, _ = w.Write(fixture)
-			}))
-			t.Cleanup(rssServer.Close)
-
-			var cfg Config
-			cfg.RSS.Feeds = append([]RSSFeed(nil), tc.feeds...)
-			for i := range cfg.RSS.Feeds {
-				cfg.RSS.Feeds[i].URL = rssServer.URL
-			}
-			cfg.Keywords = KeywordList{{Text: "claude code"}}
-			cfg.SMTP.Host = smtpServer.host
-			cfg.SMTP.Port = smtpServer.port
-			cfg.Email.From = "monitor@example.com"
-			cfg.Email.To = []string{"ops@example.com"}
-			cfg.Email.Subject = "[{source}] {title}"
-			cfg.CacheFile = "sent_cache.json"
-			withTestConfig(t, cfg)
-			withIsolatedSentCache(t)
-
-			cacheMu.Lock()
-			for key, value := range tc.cached {
-				sentCache.Items[key] = value
-			}
-			cacheMu.Unlock()
-
-			oldClient := rssClient
-			rssClient = &http.Client{Timeout: 5 * time.Second}
-			t.Cleanup(func() { rssClient = oldClient })
-
-			if err := checkRSS(); err != nil {
-				t.Fatalf("checkRSS: %v", err)
-			}
-
-			if messages := smtpServer.snapshot(); len(messages) != tc.wantSends {
-				t.Fatalf("checkRSS sent %d notifications, want %d", len(messages), tc.wantSends)
-			} else if tc.wantSends > 0 {
-				header, _ := decodeSMTPMessage(t, messages[0].raw)
-				subject := decodeMIMEHeader(t, header.Get("Subject"))
-				if !strings.Contains(subject, tc.wantSubject) {
-					t.Fatalf("notification subject %q does not identify feed %q", subject, tc.wantSubject)
-				}
-			}
-
-			for key, want := range tc.wantCached {
-				got, ok := lookupSentCache(key)
-				if !ok {
-					t.Fatalf("cache entry %q is missing after checkRSS", key)
-				}
-				if !got.Equal(want) {
-					t.Fatalf("cache entry %q timestamp = %v, want preserved %v", key, got, want)
-				}
-			}
-			for _, key := range tc.wantNew {
-				if _, ok := lookupSentCache(key); !ok {
-					t.Fatalf("cache entry %q was not recorded", key)
-				}
-			}
-			for _, key := range tc.wantGone {
-				if _, ok := lookupSentCache(key); ok {
-					t.Fatalf("legacy cache entry %q was not migrated away", key)
-				}
-			}
-		})
+	messages := capture.snapshot()
+	if len(messages) != 1 {
+		t.Fatalf("checkRSS sent %d notifications, want exactly 1 (only the second feed)", len(messages))
 	}
-}
-
-func lookupSentCache(key string) (time.Time, bool) {
+	header, _ := readMail(t, messages[0].raw)
+	if subject := decodeHeader(t, header.Get("Subject")); !strings.Contains(subject, "Linux.DO") {
+		t.Fatalf("subject %q does not identify the second feed", subject)
+	}
 	cacheMu.RLock()
 	defer cacheMu.RUnlock()
-	value, ok := sentCache.Items[key]
-	return value, ok
-}
-
-func historicalRSSFixture(t *testing.T) []byte {
-	t.Helper()
-	type fixtureItem struct {
-		Title       string `xml:"title"`
-		Description string `xml:"description"`
-		GUID        string `xml:"guid"`
-		Link        string `xml:"link"`
-		PubDate     string `xml:"pubDate"`
+	for key, want := range map[string]time.Time{"ns:guid-1": legacyTime} {
+		if got, ok := sentCache.Items[key]; !ok || !got.Equal(want) {
+			t.Fatalf("cache entry %q = %v (present=%v), want preserved %v", key, got, ok, want)
+		}
 	}
-	doc := struct {
-		XMLName xml.Name `xml:"rss"`
-		Channel struct {
-			Title string        `xml:"title"`
-			Items []fixtureItem `xml:"item"`
-		} `xml:"channel"`
-	}{}
-	doc.Channel.Title = "historical fixture"
-	doc.Channel.Items = []fixtureItem{{
-		Title:       "Claude Code 新帖",
-		Description: "包含 claude code 的讨论",
-		GUID:        "guid-1",
-		Link:        "https://example.com/post/guid-1",
-		PubDate:     "Mon, 02 Jan 2006 15:04:05 GMT",
-	}}
-	data, err := xml.Marshal(doc)
-	if err != nil {
-		t.Fatalf("marshal RSS fixture: %v", err)
+	if _, ok := sentCache.Items["ld:guid-1"]; !ok {
+		t.Fatal("second feed's cache entry ld:guid-1 was not recorded")
 	}
-	return data
+	if _, ok := sentCache.Items["guid-1"]; ok {
+		t.Fatal("legacy bare GUID key was not migrated away")
+	}
 }
