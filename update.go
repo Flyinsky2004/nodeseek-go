@@ -81,15 +81,33 @@ type updateResult struct {
 	NewPath       string
 }
 
-// assetNameFor returns the exact release asset name for a platform. It must
-// stay in sync with .github/workflows/release.yml.
+// supportedPlatforms lists every platform the updater can install. It must
+// match the build matrix in .github/workflows/release.yml, which
+// TestReleaseWorkflowMatchesUpdater enforces.
+var supportedPlatforms = []struct{ GOOS, GOARCH string }{
+	{"linux", "amd64"},
+	{"linux", "arm64"},
+	{"darwin", "amd64"},
+	{"darwin", "arm64"},
+	{"windows", "amd64"},
+	{"windows", "arm64"},
+}
+
+// assetNameFor returns the exact release asset name for a platform.
 func assetNameFor(goos, goarch string) (string, error) {
-	switch goos + "/" + goarch {
-	case "linux/amd64", "linux/arm64",
-		"darwin/amd64", "darwin/arm64",
-		"windows/amd64", "windows/arm64":
-	default:
-		return "", fmt.Errorf("不支持的平台 %s/%s（支持 linux/darwin/windows 的 amd64/arm64）", goos, goarch)
+	supported := false
+	for _, p := range supportedPlatforms {
+		if p.GOOS == goos && p.GOARCH == goarch {
+			supported = true
+			break
+		}
+	}
+	if !supported {
+		names := make([]string, len(supportedPlatforms))
+		for i, p := range supportedPlatforms {
+			names[i] = p.GOOS + "/" + p.GOARCH
+		}
+		return "", fmt.Errorf("不支持的平台 %s/%s（支持 %s）", goos, goarch, strings.Join(names, "、"))
 	}
 	name := fmt.Sprintf("%s-%s-%s", appName, goos, goarch)
 	if goos == "windows" {
