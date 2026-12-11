@@ -1,8 +1,6 @@
 # 已修 bug 的属性回归测试映射
 
-审计历史基线：`f1eaf04`（任务开始时的分支基线）。本任务后续产生的本地提交
-（`ca57d48` 及收敛提交）不改变被审计的 11 个历史提交，本文档也不以 worktree
-当前 HEAD 作为历史基线。
+审计历史基线为 `f1eaf04`。
 
 审计范围：基线可见的 11 个提交（`git log --oneline`）。所有行为结论均来自
 `git show` 的 diff、README/CLAUDE.md 契约与仓库内数据，不凭提交标题推断。
@@ -49,11 +47,11 @@ oracle；不使用 `t.Parallel`，改动的全局配置/缓存均恢复；SMTP/R
 | 旧 RSS 源回退 | `efd531a`、`524a00b` | 旧配置只有 `rss.url`；多源代码不能丢掉它 | 显式 feeds + legacy URL、仅 legacy URL | `rss.feeds` 优先；仅 URL 时合成 `{ID:"ns",Name:"NodeSeek"}` | 同左 |
 | 作者兼容 | `efd531a`、`524a00b` | Linux.DO 用 `dc:creator`，NodeSeek 用 `creator` | 仅 creator、仅 dc、两者都有、都空 | `dc:creator` 优先，否则 `creator`，都空返回空串 | 同左 |
 | 调度描述 | `c624cf7` | 启动邮件必须展示实际调度方式 | cron、均未配置 | `Cron: <expr>` / `未配置`（interval 分支由启动邮件正文覆盖） | 同左 |
-| 启动测试邮件 | `c624cf7` | 修复前无启动测试邮件，SMTP 配错要到首次命中才暴露 | 双源、双收件人、带/不带 source 的关键词、interval=60 | 恰好 1 封 `text/html; charset=UTF-8`；SMTP 信封与配置一致；正文含真实 feed、关键词 `[source] text`、调度描述、收件人、可解析的启动时间与 cad876b 的 viewport 标记 | `TestHistoricalStartupEmailProperties` |
-| 通知邮件模板 | `cad876b` | 旧模板为彩色渐变、`h2` 头、无 viewport、CSS 含 `%%` 转义 | 标题/描述/分类/作者/链接/时间、`dc:creator` 优先、双收件人、`{title}`+`{source}` 模板 | 主题完全替换且无花括号残留；正文含真实字段值、关键词 chip、`<h1>标题</h1>`、viewport、分区标签与链接；无 `%%`/`%!` 等渲染残留 | `TestHistoricalNotificationEmailProperties` |
+| 启动测试邮件 | `c624cf7` | 修复前无启动测试邮件，SMTP 配错要到首次命中才暴露 | 间隔、Cron、未配置三种调度；零到两个源、一到两个收件人、带与不带来源的关键词 | 恰好 1 封 `text/html; charset=UTF-8`；SMTP 信封与配置一致；正文含真实 feed、关键词 `[source] text`、调度描述、收件人、可解析的启动时间与 cad876b 的 viewport 标记 | `TestHistoricalStartupEmailProperties` |
+| 通知邮件模板 | `cad876b` | 旧模板为彩色渐变、`h2` 头、无 viewport、CSS 含 `%%` 转义 | 两组来源、标题和链接；有或无 `dc:creator`、不同关键词数量、双收件人、`{title}`+`{source}` 模板 | 主题完全替换且无花括号残留；正文含真实字段值、关键词 chip、`<h1>标题</h1>`、viewport、分区标签与链接；无 `%%`/`%!` 等渲染残留 | `TestHistoricalNotificationEmailProperties` |
 | 缓存迁移 + 按源去重 | `524a00b`（源起 `efd531a`） | 旧版本以裸 GUID 存缓存；多源改造后若直接改用 `feedID:guid` 会重发旧帖，若仍用裸 GUID 会压制第二个源 | 两个源共享同一 GUID；裸 key `guid-1` 已存在 | 第一个源迁移为 `ns:guid-1` 且时间戳保留、不重发；第二个源独立发送 1 封 `Linux.DO` 通知并写入 `ld:guid-1`；裸 key 删除 | `TestHistoricalSentCacheCompatibilityProperties` |
 | 依赖门位置 | `5638b61` | 修复前 CI 未提交 `go.sum`、未在 Test/Build 前校验依赖 | 真实 workflow 文本 + 4 个定向变体 | test/build 各含一个依赖门（`go mod download`、`go mod verify`、`git diff --exit-code -- go.mod go.sum`）且位于 Test/Build 之前；`go.sum` 已提交且未被 `.gitignore` 忽略 | `TestHistoricalReleaseDependencyGates` |
-| 依赖门承重 | `5638b61` | 同上 | 删除 test/build 门、把门移到 Test 之后、把 `go mod verify` 换成 `true` | 每个变体都必须被同一小范围解析器检出 | `TestHistoricalReleaseGateMutations` |
+| 依赖门承重 | `5638b61` | 同上 | 删除 test/build 门、把门移到 Test 之后、将 `go mod verify` 注释掉 | 每个变体都必须被同一小范围解析器检出 | `TestHistoricalReleaseGateMutations` |
 
 ## 3. Release 属性的收敛范围
 
@@ -78,21 +76,16 @@ oracle；不使用 `t.Parallel`，改动的全局配置/缓存均恢复；SMTP/R
    变化、下载失败、降级拒绝）已由 `update_test.go` 覆盖；workflow 侧的
    `sha256sum`/数量门按收敛要求未重复自动化。
 5. **缓存 30 天过期**：README 契约，非上述四个显式 fix；为收敛范围未新增属性。
-6. **启动邮件的 cron/未配置调度变体**：仅 `getScheduleDesc` 的 cron/未配置分支
-   在配置兼容测试中检查；启动邮件正文只覆盖 interval 分支。
-7. **`8c3cb24`、`3062498`**：初始提交与 Go 版本升级，无 bug，不构造属性。
-8. **README 陈旧描述**：`README.md` 第 7 条“关键词匹配：大小写敏感”与
+6. **`8c3cb24`、`3062498`**：初始提交与 Go 版本升级，无 bug，不构造属性。
+7. **README 陈旧描述**：`README.md` 第 7 条“关键词匹配：大小写敏感”与
    `6076927` 之后的代码/diff 矛盾；README 属于只读范围，未修改，记录为文档缺口。
-9. 所有新增测试按 YOLO 只编译、未运行，因此不声称任何红绿结果。
+8. 所有新增测试按 YOLO 只编译、未运行，因此不声称任何红绿结果。
 
 ## 5. 规模与验收
 
-两个测试文件合计 743 行（properties 360 + smtp 383），略高于 500–650 行的目标：
-其中本地 SMTP 协议/MIME fixture 约 180 行是捕获真实邮件协议与正文的最小设施，
-其余为四个显式 fix 的历史反例、生成器和变体证据；已从初版 1,971 行收敛至此，
-去掉了通用 YAML 解析器、矩阵重复验证与较弱兼容变体，未再牺牲证据做进一步压缩。
+测试复用现有配置和 RSS fixture。依赖验证检查针对发布工作流的步骤与实际命令。
 
-实际执行的命令与结果记录在任务 `result.txt`。结论是“构建级通过，测试未跑”：
+构建级通过，测试未跑。
 `go build -o /dev/null ./...`、`go test -run '^$' ./...`（仅编译测试）、
 `go vet ./...`、`gofmt`（仅两个新增 Go 文件）与 `git diff --check` 均无错误。
 未执行常规测试、fuzz 或其他测试套件。

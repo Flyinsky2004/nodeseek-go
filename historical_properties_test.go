@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -169,9 +170,10 @@ func TestHistoricalConfigCompatibility(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 type historicalWorkflowStep struct {
-	name string
-	run  string
-	raw  string
+	name       string
+	run        string
+	raw        string
+	start, end int
 }
 
 func workflowIndent(line string) int {
@@ -196,6 +198,7 @@ func historicalWorkflowSteps(content, job string) []historicalWorkflowStep {
 	if stepsAt < 0 {
 		return nil
 	}
+	offset := loc[1] + stepsAt + len("\n    steps:\n")
 	block = block[stepsAt+len("\n    steps:\n"):]
 	starts := regexp.MustCompile(`(?m)^      - `).FindAllStringIndex(block, -1)
 	steps := make([]historicalWorkflowStep, 0, len(starts))
@@ -204,7 +207,7 @@ func historicalWorkflowSteps(content, job string) []historicalWorkflowStep {
 		if i+1 < len(starts) {
 			end = starts[i+1][0]
 		}
-		step := historicalWorkflowStep{raw: block[start[0]:end]}
+		step := historicalWorkflowStep{raw: block[start[0]:end], start: offset + start[0], end: offset + end}
 		parseHistoricalWorkflowStep(&step)
 		steps = append(steps, step)
 	}
@@ -262,7 +265,7 @@ func historicalDependencyGateErrors(content string) []string {
 			continue
 		}
 		for _, command := range []string{"go mod download", "go mod verify", "git diff --exit-code -- go.mod go.sum"} {
-			if !strings.Contains(steps[gate].run, command) {
+			if !slices.Contains(strings.Split(steps[gate].run, "\n"), command) {
 				add("%s job dependency gate is missing %q", requirement.job, command)
 			}
 		}
@@ -313,33 +316,37 @@ func TestHistoricalReleaseGateMutations(t *testing.T) {
 		t.Fatalf("read release workflow: %v", err)
 	}
 	original := string(content)
-	rawStep := func(job, name string) string {
+	findStep := func(job, name string) historicalWorkflowStep {
 		t.Helper()
 		for _, step := range historicalWorkflowSteps(original, job) {
 			if step.name == name {
-				return step.raw
+				return step
 			}
 		}
 		t.Fatalf("workflow is missing step %q in job %q", name, job)
-		return ""
+		return historicalWorkflowStep{}
 	}
-	testGate := rawStep("test", "Download and verify dependencies")
-	testStep := rawStep("test", "Test")
-	buildGate := rawStep("build", "Download and verify dependencies")
+	testGate := findStep("test", "Download and verify dependencies")
+	testStep := findStep("test", "Test")
+	buildGate := findStep("build", "Download and verify dependencies")
 
 	cases := []struct {
 		name   string
 		want   string
 		mutate func(string) string
 	}{
-		{"test-gate-removed", "missing", func(c string) string { return strings.Replace(c, testGate, "", 1) }},
-		{"build-gate-removed", "missing", func(c string) string { return strings.Replace(c, buildGate, "", 1) }},
+		{"test-gate-removed", "test job is missing", func(c string) string {
+			return c[:testGate.start] + c[testGate.end:]
+		}},
+		{"build-gate-removed", "build job is missing", func(c string) string {
+			return c[:buildGate.start] + c[buildGate.end:]
+		}},
 		{"test-gate-after-test", "must run before", func(c string) string {
-			c = strings.Replace(c, testGate, "", 1)
-			return strings.Replace(c, testStep, testStep+testGate, 1)
+			return c[:testGate.start] + c[testGate.end:testStep.end] + testGate.raw + c[testStep.end:]
 		}},
 		{"gate-loses-verify", "go mod verify", func(c string) string {
-			return strings.Replace(c, testGate, strings.Replace(testGate, "go mod verify", "true", 1), 1)
+			commented := strings.Replace(testGate.raw, "go mod verify", "# go mod verify", 1)
+			return c[:testGate.start] + commented + c[testGate.end:]
 		}},
 	}
 	for _, tc := range cases {

@@ -184,60 +184,77 @@ func noSprintfArtifacts(t *testing.T, parts ...string) {
 // Counterexample: before c624cf7 no startup email existed, so a broken SMTP
 // setup stayed silent until the first matching post.
 func TestHistoricalStartupEmailProperties(t *testing.T) {
-	capture := newMailCapture(t)
-	var cfg Config
-	cfg.SMTP.Host, cfg.SMTP.Port = capture.host, capture.port
-	cfg.Email.From, cfg.Email.To = "monitor@example.com", []string{"ops@example.com", "oncall@example.com"}
-	cfg.RSS.IntervalSeconds = 60
-	cfg.RSS.Feeds = []RSSFeed{
-		{ID: "ns", Name: "NodeSeek", URL: "https://example.com/rss"},
-		{ID: "ld", Name: "Linux.DO", URL: "https://example.com/ld"},
-	}
-	cfg.Keywords = KeywordList{{Text: "德鸡"}, {Text: "Claude Code", Source: "ns"}}
-	withTestConfig(t, cfg)
-
-	before := time.Now()
-	if err := sendTestEmail(); err != nil {
-		t.Fatalf("sendTestEmail: %v", err)
-	}
-	after := time.Now()
-	messages := capture.snapshot()
-	if len(messages) != 1 {
-		t.Fatalf("startup sent %d messages, want 1", len(messages))
-	}
-	if messages[0].from != cfg.Email.From || strings.Join(messages[0].to, ",") != strings.Join(cfg.Email.To, ",") {
-		t.Fatalf("envelope = %q -> %v, want %q -> %v", messages[0].from, messages[0].to, cfg.Email.From, cfg.Email.To)
-	}
-	header, body := readMail(t, messages[0].raw)
-	requireHTMLMail(t, header)
-	subject := decodeHeader(t, header.Get("Subject"))
-	if !strings.Contains(subject, "启动测试邮件") {
-		t.Fatalf("subject %q does not identify the startup test", subject)
-	}
-	for _, feed := range cfg.RSS.Feeds {
-		if want := fmt.Sprintf("%s (%s)", feed.Name, feed.URL); !strings.Contains(body, want) {
-			t.Errorf("startup body is missing feed %q", want)
-		}
-	}
-	for _, keyword := range cfg.Keywords {
-		source := keyword.Source
-		if source == "" {
-			source = "all"
-		}
-		if want := fmt.Sprintf("[%s] %s", source, keyword.Text); !strings.Contains(body, want) {
-			t.Errorf("startup body is missing keyword %q", want)
-		}
-	}
-	for _, want := range []string{
-		fmt.Sprintf("每 %d 秒执行一次", cfg.RSS.IntervalSeconds), strings.Join(cfg.Email.To, ", "),
-		`<meta name="viewport"`, "程序启动成功", "执行频率",
+	for _, tc := range []struct {
+		name      string
+		interval  int
+		cron      string
+		schedule  string
+		feedCount int
+		toCount   int
+	}{
+		{"interval", 60, "", "每 60 秒执行一次", 2, 2},
+		{"cron", 0, "*/5 * * * *", "Cron: */5 * * * *", 1, 1},
+		{"unscheduled", 0, "", "未配置", 0, 2},
 	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("startup body is missing %q", want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			capture := newMailCapture(t)
+			var cfg Config
+			cfg.SMTP.Host, cfg.SMTP.Port = capture.host, capture.port
+			cfg.Email.From, cfg.Email.To = "monitor@example.com", []string{"ops@example.com", "oncall@example.com"}
+			cfg.Email.To = cfg.Email.To[:tc.toCount]
+			cfg.RSS.IntervalSeconds, cfg.RSS.Cron = tc.interval, tc.cron
+			cfg.RSS.Feeds = []RSSFeed{
+				{ID: "ns", Name: "NodeSeek", URL: "https://example.com/rss"},
+				{ID: "ld", Name: "Linux.DO", URL: "https://example.com/ld"},
+			}
+			cfg.RSS.Feeds = cfg.RSS.Feeds[:tc.feedCount]
+			cfg.Keywords = KeywordList{{Text: "德鸡"}, {Text: "Claude Code", Source: "ns"}}
+			withTestConfig(t, cfg)
+
+			before := time.Now()
+			if err := sendTestEmail(); err != nil {
+				t.Fatalf("sendTestEmail: %v", err)
+			}
+			after := time.Now()
+			messages := capture.snapshot()
+			if len(messages) != 1 {
+				t.Fatalf("startup sent %d messages, want 1", len(messages))
+			}
+			if messages[0].from != cfg.Email.From || strings.Join(messages[0].to, ",") != strings.Join(cfg.Email.To, ",") {
+				t.Fatalf("envelope = %q -> %v, want %q -> %v", messages[0].from, messages[0].to, cfg.Email.From, cfg.Email.To)
+			}
+			header, body := readMail(t, messages[0].raw)
+			requireHTMLMail(t, header)
+			subject := decodeHeader(t, header.Get("Subject"))
+			if !strings.Contains(subject, "启动测试邮件") {
+				t.Fatalf("subject %q does not identify the startup test", subject)
+			}
+			for _, feed := range cfg.RSS.Feeds {
+				if want := fmt.Sprintf("%s (%s)", feed.Name, feed.URL); !strings.Contains(body, want) {
+					t.Errorf("startup body is missing feed %q", want)
+				}
+			}
+			for _, keyword := range cfg.Keywords {
+				source := keyword.Source
+				if source == "" {
+					source = "all"
+				}
+				if want := fmt.Sprintf("[%s] %s", source, keyword.Text); !strings.Contains(body, want) {
+					t.Errorf("startup body is missing keyword %q", want)
+				}
+			}
+			for _, want := range []string{
+				tc.schedule, strings.Join(cfg.Email.To, ", "),
+				`<meta name="viewport"`, "程序启动成功", "执行频率",
+			} {
+				if !strings.Contains(body, want) {
+					t.Errorf("startup body is missing %q", want)
+				}
+			}
+			assertTimestampWithin(t, body, before, after)
+			noSprintfArtifacts(t, body, subject)
+		})
 	}
-	assertTimestampWithin(t, body, before, after)
-	noSprintfArtifacts(t, body, subject)
 }
 
 func assertTimestampWithin(t *testing.T, body string, before, after time.Time) {
@@ -256,64 +273,74 @@ func assertTimestampWithin(t *testing.T, body string, before, after time.Time) {
 // notification mail keeps the semantic fields and the added structure
 // (viewport, h1 header, labeled sections) without snapshotting the template.
 func TestHistoricalNotificationEmailProperties(t *testing.T) {
-	capture := newMailCapture(t)
-	item := Item{
-		Title: "Claude Code 发布 0.5", Description: "新版本带来了更好的终端体验",
-		Link: "https://example.com/post/1", PubDate: "Mon, 02 Jan 2006 15:04:05 GMT",
-		Category: "技术", Creator: "plain-author", DCCreator: "dc-author",
-	}
-	feed := RSSFeed{ID: "ns", Name: "NodeSeek"}
-	keywords := []string{"Claude Code", "发布"}
-	var cfg Config
-	cfg.SMTP.Host, cfg.SMTP.Port = capture.host, capture.port
-	cfg.Email.From, cfg.Email.To = "monitor@example.com", []string{"ops@example.com", "oncall@example.com"}
-	cfg.Email.Subject = "[{source}] {title}"
-	withTestConfig(t, cfg)
+	for _, tc := range []struct {
+		source, feed, title, dc, author string
+		keywords                        []string
+	}{
+		{"ns", "NodeSeek", "Claude Code 发布 0.5", "dc-author", "dc-author", []string{"Claude Code", "发布"}},
+		{"ld", "Linux.DO", "Release 1.7", "", "plain-author", []string{"Release"}},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			capture := newMailCapture(t)
+			item := Item{
+				Title: tc.title, Description: "新版本带来了更好的终端体验",
+				Link: "https://example.com/post/" + tc.source, PubDate: "Mon, 02 Jan 2006 15:04:05 GMT",
+				Category: "技术", Creator: "plain-author", DCCreator: tc.dc,
+			}
+			feed := RSSFeed{ID: tc.source, Name: tc.feed}
+			keywords := tc.keywords
+			var cfg Config
+			cfg.SMTP.Host, cfg.SMTP.Port = capture.host, capture.port
+			cfg.Email.From, cfg.Email.To = "monitor@example.com", []string{"ops@example.com", "oncall@example.com"}
+			cfg.Email.Subject = "[{source}] {title}"
+			withTestConfig(t, cfg)
 
-	if err := sendEmail(item, keywords, feed); err != nil {
-		t.Fatalf("sendEmail: %v", err)
+			if err := sendEmail(item, keywords, feed); err != nil {
+				t.Fatalf("sendEmail: %v", err)
+			}
+			messages := capture.snapshot()
+			if len(messages) != 1 {
+				t.Fatalf("notification sent %d messages, want 1", len(messages))
+			}
+			if messages[0].from != cfg.Email.From || strings.Join(messages[0].to, ",") != strings.Join(cfg.Email.To, ",") {
+				t.Fatalf("envelope = %q -> %v, want %q -> %v", messages[0].from, messages[0].to, cfg.Email.From, cfg.Email.To)
+			}
+			header, body := readMail(t, messages[0].raw)
+			requireHTMLMail(t, header)
+			subject := decodeHeader(t, header.Get("Subject"))
+			if want := "[" + tc.feed + "] " + tc.title; subject != want || strings.ContainsAny(subject, "{}") {
+				t.Fatalf("subject = %q, want %q", subject, want)
+			}
+			for label, value := range map[string]string{
+				"title": item.Title, "description": item.Description, "link": item.Link, "pubDate": item.PubDate,
+				"category": item.Category, "author": tc.author, "feed": feed.Name,
+			} {
+				if !strings.Contains(body, value) {
+					t.Errorf("notification body is missing %s %q", label, value)
+				}
+			}
+			if tc.dc != "" && strings.Contains(body, item.Creator) {
+				t.Errorf("body must prefer dc:creator %q over creator %q", item.DCCreator, item.Creator)
+			}
+			for _, keyword := range keywords {
+				if chip := fmt.Sprintf(`<span class="keywords">%s</span>`, keyword); !strings.Contains(body, chip) {
+					t.Errorf("notification body is missing keyword chip %q", chip)
+				}
+			}
+			for _, marker := range []string{
+				`<meta name="viewport"`, "<h1>" + item.Title + "</h1>", "匹配关键词",
+				"内容摘要", "查看完整内容", `href="` + item.Link + `"`,
+			} {
+				if !strings.Contains(body, marker) {
+					t.Errorf("notification body is missing %q", marker)
+				}
+			}
+			if strings.Contains(body, "%%") {
+				t.Error("body contains an unrendered %% escape from the old template")
+			}
+			noSprintfArtifacts(t, body, subject)
+		})
 	}
-	messages := capture.snapshot()
-	if len(messages) != 1 {
-		t.Fatalf("notification sent %d messages, want 1", len(messages))
-	}
-	if messages[0].from != cfg.Email.From || strings.Join(messages[0].to, ",") != strings.Join(cfg.Email.To, ",") {
-		t.Fatalf("envelope = %q -> %v, want %q -> %v", messages[0].from, messages[0].to, cfg.Email.From, cfg.Email.To)
-	}
-	header, body := readMail(t, messages[0].raw)
-	requireHTMLMail(t, header)
-	subject := decodeHeader(t, header.Get("Subject"))
-	if want := "[NodeSeek] " + item.Title; subject != want || strings.ContainsAny(subject, "{}") {
-		t.Fatalf("subject = %q, want %q", subject, want)
-	}
-	for label, value := range map[string]string{
-		"title": item.Title, "description": item.Description, "link": item.Link, "pubDate": item.PubDate,
-		"category": item.Category, "author": item.DCCreator, "feed": feed.Name,
-	} {
-		if !strings.Contains(body, value) {
-			t.Errorf("notification body is missing %s %q", label, value)
-		}
-	}
-	if strings.Contains(body, item.Creator) {
-		t.Errorf("body must prefer dc:creator %q over creator %q", item.DCCreator, item.Creator)
-	}
-	for _, keyword := range keywords {
-		if chip := fmt.Sprintf(`<span class="keywords">%s</span>`, keyword); !strings.Contains(body, chip) {
-			t.Errorf("notification body is missing keyword chip %q", chip)
-		}
-	}
-	for _, marker := range []string{
-		`<meta name="viewport"`, "<h1>" + item.Title + "</h1>", "匹配关键词",
-		"内容摘要", "查看完整内容", `href="` + item.Link + `"`,
-	} {
-		if !strings.Contains(body, marker) {
-			t.Errorf("notification body is missing %q", marker)
-		}
-	}
-	if strings.Contains(body, "%%") {
-		t.Error("body contains an unrendered %% escape from the old template")
-	}
-	noSprintfArtifacts(t, body, subject)
 }
 
 // TestHistoricalSentCacheCompatibilityProperties pins 524a00b's two cache
